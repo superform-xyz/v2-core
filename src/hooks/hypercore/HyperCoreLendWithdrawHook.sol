@@ -15,8 +15,8 @@ import { ISuperHook, ISuperHookInspector } from "../../interfaces/ISuperHook.sol
 /// @notice Withdraws a supplied balance of the executing account from the HyperCore lending reserve back to spot
 /// @dev CoreWriter action 15, arguments (uint8 encodedOperation, uint64 token, uint64 wei), operation 1 = Withdraw.
 ///      The operation is a constant here, not a data field. HyperCoreLendSupplyHook is the inverse.
-/// @dev `wei == 0` is allowed and means "withdraw all". This is the leg that frees USDC auto-supplied under
-///      Portfolio Margin before HyperCoreSendAssetHook can move it.
+/// @dev `wei == 0` is allowed and means "withdraw all". Expected, but not yet verified on a Portfolio Margin
+///      account, to be the leg that frees auto-supplied USDC before HyperCoreSendAssetHook can move it.
 /// @dev `amountWei` is in HyperCore units (`weiDecimals` of the token: 8 for USDC and HYPE, most others differ),
 ///      not EVM wei, so there is no usePrevHookAmount. CoreWriter never reverts; an amount above the balance or
 ///      the reserve's liquidity is dropped silently, and a withdraw under high utilisation may be partial. Do not
@@ -69,9 +69,9 @@ contract HyperCoreLendWithdrawHook is BaseHyperCoreWriterHook {
     }
 
     /// @inheritdoc ISuperHookInspector
-    /// @dev The token is an index, not an address, so only the writer is surfaced.
-    function inspect(bytes calldata) external view override returns (bytes memory) {
-        return abi.encodePacked(CORE_WRITER);
+    /// @dev Writer plus the token index, so a root commits to one token rather than any index.
+    function inspect(bytes calldata data) external view override returns (bytes memory) {
+        return abi.encodePacked(CORE_WRITER, BytesLib.toUint64(data, TOKEN_POSITION));
     }
 
     /*//////////////////////////////////////////////////////////////

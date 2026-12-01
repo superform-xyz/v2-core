@@ -68,7 +68,8 @@ contract HyperCoreWriterLeavesUserOpTest is Helpers, RhinestoneModuleKit {
         userOp.execUserOps();
     }
 
-    /// @dev The enrolment-shaped chain: put the account in PM, then withdraw-all USDC from the lending reserve.
+    /// @dev Encoding and order only. A mode leaf and a leg that depends on the new mode must not share a user op
+    ///      in production (the mode is not readable on-chain); the hooks cannot enforce that, the planner does.
     function test_UserOp_PMThenWithdrawAll_SenderIsAccount_BytesExact() public {
         address[] memory hooks = new address[](2);
         hooks[0] = address(setPM);
@@ -93,7 +94,7 @@ contract HyperCoreWriterLeavesUserOpTest is Helpers, RhinestoneModuleKit {
         );
     }
 
-    /// @dev Exit chain: supply back, then leave PM. Order on the wire is the hook order.
+    /// @dev Encoding and order only (same caveat as above). Order on the wire is the hook order.
     function test_UserOp_SupplyThenStandard_OrderPreserved() public {
         address[] memory hooks = new address[](2);
         hooks[0] = address(lendSupply);

@@ -264,9 +264,19 @@ contract HyperCoreLendHooksTest is Helpers {
         assertEq(withdraw.amountRoles(data).length, 0);
     }
 
-    function testFuzz_Inspect_IsWriterOnly(bytes memory data) public view {
-        assertEq(supply.inspect(data), abi.encodePacked(CORE_WRITER));
-        assertEq(withdraw.inspect(data), abi.encodePacked(CORE_WRITER));
+    /// @dev `inspect` pins the token index next to the writer, so a root commits to one token.
+    function testFuzz_Inspect_IsWriterPlusToken(uint64 token, uint64 amountWei) public view {
+        bytes memory data = abi.encodePacked(bytes32(0), bytes20(0), token, amountWei);
+        assertEq(supply.inspect(data), abi.encodePacked(CORE_WRITER, token));
+        assertEq(withdraw.inspect(data), abi.encodePacked(CORE_WRITER, token));
+    }
+
+    function test_Inspect_ShortDataReverts() public {
+        bytes memory short = abi.encodePacked(bytes32(0), bytes20(0));
+        vm.expectRevert();
+        supply.inspect(short);
+        vm.expectRevert();
+        withdraw.inspect(short);
     }
 
     /// @dev S2 at the ABI level: the resize entry point does not exist on either leaf. A low-level call to

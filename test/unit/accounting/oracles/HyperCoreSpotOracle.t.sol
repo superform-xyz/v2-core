@@ -51,6 +51,8 @@ contract HyperCoreSpotOracleTest is Test {
         _mockPair(PURR_USDC_PAIR, "PURR/USDC", PURR, USDC, 250_000);
         _mockLending(user, USDC, 0, 0, 1000e8, 1001e8);
         _mockLending(user, HYPE, 0, 0, 0, 0);
+        _mockReserve(USDC);
+        _mockReserve(HYPE);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -91,8 +93,29 @@ contract HyperCoreSpotOracleTest is Test {
         );
     }
 
+    /// @dev A token with a lending reserve; figures are placeholders, only "answers" matters for the probe.
+    function _mockReserve(uint64 token) internal {
+        vm.mockCall(
+            BORROW_LEND_RESERVE_STATE,
+            abi.encode(token),
+            abi.encode(HyperCoreReadLib.BorrowLendReserveState(1, 2, 3, 4, 5, 6, 7, 8))
+        );
+    }
+
     function _q(uint64 token, uint64 spotIndex) internal pure returns (IHyperCoreSpotSnapshot.SpotQuery memory) {
-        return IHyperCoreSpotSnapshot.SpotQuery({ token: token, spotIndex: spotIndex });
+        return _q(token, spotIndex, USDC);
+    }
+
+    function _q(
+        uint64 token,
+        uint64 spotIndex,
+        uint64 quote
+    )
+        internal
+        pure
+        returns (IHyperCoreSpotSnapshot.SpotQuery memory)
+    {
+        return IHyperCoreSpotSnapshot.SpotQuery({ token: token, spotIndex: spotIndex, quoteToken: quote });
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -154,6 +177,7 @@ contract HyperCoreSpotOracleTest is Test {
 
     /// @dev The consumer-side conversion the interface documents, checked once against the fixture so the doc
     ///      formula and the raw fields agree: value in quote wei = total * px / 10^(weiDecimals - szDecimals).
+    ///      USDC-specific: the short form only holds because the quote (USDC) has 8 wei decimals.
     function test_GetSpotSnapshot_DocumentedConversionYieldsExpectedQuoteWei() public view {
         IHyperCoreSpotSnapshot.SpotRow memory r = oracle.getSpotBalance(user, HYPE);
         uint64 px = oracle.getSpotSnapshot(user, _single(_q(HYPE, HYPE_USDC_PAIR))).rows[0].spotPx;
@@ -202,6 +226,19 @@ contract HyperCoreSpotOracleTest is Test {
             abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_PAIR_MISMATCH.selector, HYPE, PURR_USDC_PAIR, PURR)
         );
         oracle.getSpotSnapshot(user, _single(_q(HYPE, PURR_USDC_PAIR)));
+    }
+
+    function test_GetSpotSnapshot_RevertsOnQuoteMismatch() public {
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_QUOTE_MISMATCH.selector, HYPE_USDC_PAIR, uint64(5), USDC)
+        );
+        oracle.getSpotSnapshot(user, _single(_q(HYPE, HYPE_USDC_PAIR, 5)));
+    }
+
+    function test_GetSpotSnapshot_RevertsOnZeroPrice() public {
+        vm.mockCall(SPOT_PX, abi.encode(HYPE_USDC_PAIR), abi.encode(uint64(0)));
+        vm.expectRevert(abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_PX_ZERO.selector, HYPE_USDC_PAIR));
+        oracle.getSpotSnapshot(user, _single(_q(HYPE, HYPE_USDC_PAIR)));
     }
 
     function test_GetSpotSnapshot_RevertsZeroAccount() public {
@@ -263,9 +300,9 @@ contract HyperCoreSpotOracleTest is Test {
         assertEq(s.rows[0].borrowValue, 2003e8, "value includes interest owed");
     }
 
-    /// @dev Live behaviour: 0x811 FAILS for an (account, token) with no lending entry. That row is reported, not
-    ///      thrown: `hasEntry == false`, zeros, and the other rows are unaffected.
-    function test_GetLendingSnapshot_NoEntry_IsAFalseRowNotARevert() public {
+    /// @dev Live behaviour: 0x811 fails for an (account, token) with no lending entry. On a token whose reserve
+    ///      answers, that row is reported, not thrown: `hasEntry == false`, zeros, other rows unaffected.
+    function test_GetLendingSnapshot_ValidReserveNoEntry_IsAFalseRowNotARevert() public {
         vm.mockCallRevert(BORROW_LEND_USER_STATE, abi.encode(user, HYPE), "");
         uint64[] memory tokens = new uint64[](3);
         tokens[0] = USDC;
@@ -281,6 +318,45 @@ contract HyperCoreSpotOracleTest is Test {
         assertEq(s.rows[1].supplyValue, 0);
         assertTrue(s.rows[2].hasEntry, "rows after a false row are still read");
         assertEq(s.rows[2].supplyValue, 1001e8);
+    }
+
+    /// @dev An unknown token index: the reserve probe fails, so the whole call fails closed instead of a false row.
+    function test_GetLendingSnapshot_UnknownToken_FailsClosed() public {
+        vm.etch(BORROW_LEND_RESERVE_STATE, address(new GasBurnerAll()).code);
+        vm.clearMockedCalls();
+        vm.mockCall(CORE_USER_EXISTS, abi.encode(user), abi.encode(true));
+        _mockLending(user, 9999, 0, 0, 0, 0); // even an answering 0x811 does not rescue an unknown token
+        uint64[] memory tokens = new uint64[](1);
+        tokens[0] = 9999;
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, BORROW_LEND_RESERVE_STATE)
+        );
+        oracle.getLendingSnapshot(user, tokens);
+    }
+
+    /// @dev A real token without a reserve (live: PURR) reverts; it is not "no debt".
+    function test_GetLendingSnapshot_NonReserveToken_Reverts() public {
+        vm.mockCallRevert(BORROW_LEND_RESERVE_STATE, abi.encode(PURR), "");
+        vm.mockCallRevert(BORROW_LEND_USER_STATE, abi.encode(user, PURR), "");
+        uint64[] memory tokens = new uint64[](2);
+        tokens[0] = USDC;
+        tokens[1] = PURR;
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, BORROW_LEND_RESERVE_STATE)
+        );
+        oracle.getLendingSnapshot(user, tokens);
+    }
+
+    /// @dev The reserve probe runs before the lenient read: a non-reserve token never reaches 0x811.
+    function test_GetLendingSnapshot_ReserveProbePrecedesUserRead() public {
+        vm.mockCallRevert(BORROW_LEND_RESERVE_STATE, abi.encode(PURR), "");
+        vm.expectCall(BORROW_LEND_USER_STATE, abi.encode(user, PURR), 0);
+        uint64[] memory tokens = new uint64[](1);
+        tokens[0] = PURR;
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, BORROW_LEND_RESERVE_STATE)
+        );
+        oracle.getLendingSnapshot(user, tokens);
     }
 
     /// @dev A fresh account with no lending entries anywhere: every row false, call succeeds.

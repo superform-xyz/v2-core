@@ -116,7 +116,7 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
 
     /// @inheritdoc ISuperHookInflowOutflow
     /// @dev Authoritatively sizeless. These hooks carry no resizable amount.
-    ///      Not virtual (like _pipeMode): no leaf may re-expose a resizable amount.
+    ///      Not virtual: no leaf may re-expose a resizable amount.
     function decodeAmounts(bytes memory) external pure override returns (uint256[] memory amounts) {
         amounts = new uint256[](0);
     }

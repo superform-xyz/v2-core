@@ -14,8 +14,9 @@ import { BaseHyperCoreWriterHook } from "./BaseHyperCoreWriterHook.sol";
 /// @dev HyperCore gates PM on account value and only enables it on a flat account. None of that is readable
 ///      on-chain and CoreWriter never reverts, so a refused request is a silent no-op. Confirm the mode off-chain
 ///      and do not chain a PM-dependent leg in the same user op.
-/// @dev Persistent setting; the exit is a separate intent via HyperCoreSetStandardAccountHook. In PM,
-///      usdClassTransfer, spotSend and usdSend are disabled; only sendAsset moves funds.
+/// @dev Persistent setting; the exit is a separate intent via HyperCoreSetStandardAccountHook. Under Unified
+///      mode usdClassTransfer, spotSend and usdSend are rejected and only sendAsset moves funds; the same is
+///      expected for PM but not yet verified.
 contract HyperCoreSetPortfolioMarginAccountHook is BaseHyperCoreWriterHook {
     uint256 private constant DATA_LENGTH = 52;
     uint8 private constant PORTFOLIO_MARGIN_ACCOUNT = 3;

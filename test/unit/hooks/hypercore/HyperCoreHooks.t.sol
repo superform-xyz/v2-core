@@ -763,8 +763,10 @@ contract HyperCoreHooksTest is Helpers {
         );
         assertEq(setStandard.inspect(_header()), abi.encodePacked(CORE_WRITER), "setStandard: coreWriter only");
         bytes memory lendData = abi.encodePacked(_header(), uint64(0), uint64(1));
-        assertEq(lendSupply.inspect(lendData), abi.encodePacked(CORE_WRITER), "lendSupply: coreWriter only");
-        assertEq(lendWithdraw.inspect(lendData), abi.encodePacked(CORE_WRITER), "lendWithdraw: coreWriter only");
+        assertEq(lendSupply.inspect(lendData), abi.encodePacked(CORE_WRITER, uint64(0)), "lendSupply: writer + token");
+        assertEq(
+            lendWithdraw.inspect(lendData), abi.encodePacked(CORE_WRITER, uint64(0)), "lendWithdraw: writer + token"
+        );
     }
 }
 
