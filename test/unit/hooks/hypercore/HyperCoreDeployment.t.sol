@@ -3,6 +3,13 @@ pragma solidity 0.8.30;
 
 import { HyperCoreAddApiWalletHook } from "../../../../src/hooks/hypercore/HyperCoreAddApiWalletHook.sol";
 import { HyperCoreSetUnifiedAccountHook } from "../../../../src/hooks/hypercore/HyperCoreSetUnifiedAccountHook.sol";
+import {
+    HyperCoreSetPortfolioMarginAccountHook
+} from "../../../../src/hooks/hypercore/HyperCoreSetPortfolioMarginAccountHook.sol";
+import { HyperCoreSetStandardAccountHook } from "../../../../src/hooks/hypercore/HyperCoreSetStandardAccountHook.sol";
+import { HyperCoreLendSupplyHook } from "../../../../src/hooks/hypercore/HyperCoreLendSupplyHook.sol";
+import { HyperCoreLendWithdrawHook } from "../../../../src/hooks/hypercore/HyperCoreLendWithdrawHook.sol";
+import { HyperCoreSpotOracle } from "../../../../src/accounting/oracles/HyperCoreSpotOracle.sol";
 import { HyperCoreGasTopUpHook } from "../../../../src/hooks/hypercore/HyperCoreGasTopUpHook.sol";
 import { HyperCoreApproveBuilderFeeHook } from "../../../../src/hooks/hypercore/HyperCoreApproveBuilderFeeHook.sol";
 import { ApproveAndHyperCoreDepositHook } from "../../../../src/hooks/hypercore/ApproveAndHyperCoreDepositHook.sol";
@@ -25,7 +32,7 @@ contract FeeCapHarness is DeployV2OtherHooks {
     }
 
     function hyperCoreHookKeys() external pure returns (string[] memory keys) {
-        keys = new string[](8);
+        keys = new string[](13);
         keys[0] = HYPERCORE_ADD_API_WALLET_HOOK_KEY;
         keys[1] = HYPERCORE_USD_CLASS_TRANSFER_HOOK_KEY;
         keys[2] = HYPERCORE_SEND_ASSET_HOOK_KEY;
@@ -34,6 +41,11 @@ contract FeeCapHarness is DeployV2OtherHooks {
         keys[5] = HYPERCORE_PERP_POSITION_ORACLE_KEY;
         keys[6] = HYPERCORE_GAS_TOP_UP_HOOK_KEY;
         keys[7] = HYPERCORE_SET_UNIFIED_ACCOUNT_HOOK_KEY;
+        keys[8] = HYPERCORE_SET_PORTFOLIO_MARGIN_ACCOUNT_HOOK_KEY;
+        keys[9] = HYPERCORE_SET_STANDARD_ACCOUNT_HOOK_KEY;
+        keys[10] = HYPERCORE_LEND_SUPPLY_HOOK_KEY;
+        keys[11] = HYPERCORE_LEND_WITHDRAW_HOOK_KEY;
+        keys[12] = HYPERCORE_SPOT_ORACLE_KEY;
     }
 }
 
@@ -79,6 +91,49 @@ contract HyperCoreDeploymentTest is Helpers {
         );
         address hook = _deploy("HyperCoreSetUnifiedAccountHook", abi.encode(CORE_WRITER));
         assertEq(HyperCoreSetUnifiedAccountHook(hook).CORE_WRITER(), CORE_WRITER);
+    }
+
+    function test_LockedBytecode_SetPortfolioMarginMatchesSource() public {
+        assertEq(
+            vm.getCode("script/locked-bytecode/HyperCoreSetPortfolioMarginAccountHook.json"),
+            type(HyperCoreSetPortfolioMarginAccountHook).creationCode
+        );
+        address hook = _deploy("HyperCoreSetPortfolioMarginAccountHook", abi.encode(CORE_WRITER));
+        assertEq(HyperCoreSetPortfolioMarginAccountHook(hook).CORE_WRITER(), CORE_WRITER);
+    }
+
+    function test_LockedBytecode_SetStandardMatchesSource() public {
+        assertEq(
+            vm.getCode("script/locked-bytecode/HyperCoreSetStandardAccountHook.json"),
+            type(HyperCoreSetStandardAccountHook).creationCode
+        );
+        address hook = _deploy("HyperCoreSetStandardAccountHook", abi.encode(CORE_WRITER));
+        assertEq(HyperCoreSetStandardAccountHook(hook).CORE_WRITER(), CORE_WRITER);
+    }
+
+    function test_LockedBytecode_LendSupplyMatchesSource() public {
+        assertEq(
+            vm.getCode("script/locked-bytecode/HyperCoreLendSupplyHook.json"),
+            type(HyperCoreLendSupplyHook).creationCode
+        );
+        address hook = _deploy("HyperCoreLendSupplyHook", abi.encode(CORE_WRITER));
+        assertEq(HyperCoreLendSupplyHook(hook).CORE_WRITER(), CORE_WRITER);
+    }
+
+    function test_LockedBytecode_LendWithdrawMatchesSource() public {
+        assertEq(
+            vm.getCode("script/locked-bytecode/HyperCoreLendWithdrawHook.json"),
+            type(HyperCoreLendWithdrawHook).creationCode
+        );
+        address hook = _deploy("HyperCoreLendWithdrawHook", abi.encode(CORE_WRITER));
+        assertEq(HyperCoreLendWithdrawHook(hook).CORE_WRITER(), CORE_WRITER);
+    }
+
+    /// @dev No constructor args, like the perp oracle: the artifact IS the deployment.
+    function test_LockedBytecode_SpotOracleMatchesSource() public {
+        assertEq(vm.getCode("script/locked-bytecode/HyperCoreSpotOracle.json"), type(HyperCoreSpotOracle).creationCode);
+        address a = _deploy("HyperCoreSpotOracle", "");
+        assertEq(HyperCoreSpotOracle(a).NO_SPOT_INDEX(), type(uint64).max, "deployed oracle is live");
     }
 
     /// @dev Two-arg leaf: arg ORDER matters and a swap would still deploy cleanly.
@@ -148,10 +203,15 @@ contract HyperCoreDeploymentTest is Helpers {
     ///      instance-scoped key, and it is the sixth entry the deploy block assigns.
     function test_PerpOracleKeyNamesTheContract() public {
         string[] memory keys = new FeeCapHarness().hyperCoreHookKeys();
-        assertEq(keys.length, 8);
+        assertEq(keys.length, 13);
         assertEq(keys[5], "HyperCorePerpPositionOracle", "oracle key is the contract name");
         assertEq(keys[6], "HyperCoreGasTopUpHook", "funding hook is appended after existing contracts");
         assertEq(keys[7], "HyperCoreSetUnifiedAccountHook");
+        assertEq(keys[8], "HyperCoreSetPortfolioMarginAccountHook");
+        assertEq(keys[9], "HyperCoreSetStandardAccountHook");
+        assertEq(keys[10], "HyperCoreLendSupplyHook");
+        assertEq(keys[11], "HyperCoreLendWithdrawHook");
+        assertEq(keys[12], "HyperCoreSpotOracle", "spot oracle key is the contract name");
     }
 
     /// @dev Guards the single most confusable pair in this whole integration.

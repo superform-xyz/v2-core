@@ -10,6 +10,12 @@ import { HyperCoreAddApiWalletHook } from "../../../../src/hooks/hypercore/Hyper
 import { HyperCoreUsdClassTransferHook } from "../../../../src/hooks/hypercore/HyperCoreUsdClassTransferHook.sol";
 import { HyperCoreSendAssetHook } from "../../../../src/hooks/hypercore/HyperCoreSendAssetHook.sol";
 import { HyperCoreSetUnifiedAccountHook } from "../../../../src/hooks/hypercore/HyperCoreSetUnifiedAccountHook.sol";
+import {
+    HyperCoreSetPortfolioMarginAccountHook
+} from "../../../../src/hooks/hypercore/HyperCoreSetPortfolioMarginAccountHook.sol";
+import { HyperCoreSetStandardAccountHook } from "../../../../src/hooks/hypercore/HyperCoreSetStandardAccountHook.sol";
+import { HyperCoreLendSupplyHook } from "../../../../src/hooks/hypercore/HyperCoreLendSupplyHook.sol";
+import { HyperCoreLendWithdrawHook } from "../../../../src/hooks/hypercore/HyperCoreLendWithdrawHook.sol";
 import { HyperCoreApproveBuilderFeeHook } from "../../../../src/hooks/hypercore/HyperCoreApproveBuilderFeeHook.sol";
 import { ICoreWriter } from "../../../../src/vendor/hyperliquid/ICoreWriter.sol";
 import { ISuperHookInflowOutflow, ISuperHookOutflow } from "../../../../src/interfaces/ISuperHook.sol";
@@ -34,6 +40,10 @@ contract HyperCoreHooksTest is Helpers {
     HyperCoreApproveBuilderFeeHook internal builderFee;
     HyperCoreApproveBuilderFeeHook internal builderFeeSpot;
     HyperCoreSetUnifiedAccountHook internal setUnified;
+    HyperCoreSetPortfolioMarginAccountHook internal setPortfolioMargin;
+    HyperCoreSetStandardAccountHook internal setStandard;
+    HyperCoreLendSupplyHook internal lendSupply;
+    HyperCoreLendWithdrawHook internal lendWithdraw;
 
     function setUp() public {
         addAgent = new HyperCoreAddApiWalletHook(CORE_WRITER);
@@ -42,6 +52,10 @@ contract HyperCoreHooksTest is Helpers {
         builderFee = new HyperCoreApproveBuilderFeeHook(CORE_WRITER, MAX_FEE_PERPS);
         builderFeeSpot = new HyperCoreApproveBuilderFeeHook(CORE_WRITER, MAX_FEE_SPOT);
         setUnified = new HyperCoreSetUnifiedAccountHook(CORE_WRITER);
+        setPortfolioMargin = new HyperCoreSetPortfolioMarginAccountHook(CORE_WRITER);
+        setStandard = new HyperCoreSetStandardAccountHook(CORE_WRITER);
+        lendSupply = new HyperCoreLendSupplyHook(CORE_WRITER);
+        lendWithdraw = new HyperCoreLendWithdrawHook(CORE_WRITER);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -201,6 +215,162 @@ contract HyperCoreHooksTest is Helpers {
     function test_SetUnified_RejectsZeroAccount() public {
         vm.expectRevert(BaseHook.ADDRESS_NOT_VALID.selector);
         setUnified.build(address(0), address(0), _header());
+    }
+
+    /// @dev Same wire format as the Unified leaf; only the abstraction byte differs (3 = portfolioMargin).
+    function test_SetPortfolioMargin_EncodesExecutingAccountAndPortfolioMarginMode() public view {
+        bytes memory header = abi.encodePacked(bytes32(uint256(1)), address(0xCAFE));
+        bytes memory payload = _payloadOf(setPortfolioMargin.build(address(0), address(0xBEEF), header));
+        assertEq(
+            payload,
+            hex"01000010" hex"000000000000000000000000000000000000000000000000000000000000beef"
+            hex"0000000000000000000000000000000000000000000000000000000000000003"
+        );
+    }
+
+    /// @dev The trailing byte is a DIFFERENT valid mode: a smuggled mode byte is rejected, not consumed.
+    function test_SetPortfolioMargin_RequiresExactlyTheStrategyHeader() public {
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        setPortfolioMargin.build(address(0), address(this), new bytes(51));
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        setPortfolioMargin.build(address(0), address(this), abi.encodePacked(_header(), uint8(1)));
+    }
+
+    function test_SetPortfolioMargin_RejectsZeroAccount() public {
+        vm.expectRevert(BaseHook.ADDRESS_NOT_VALID.selector);
+        setPortfolioMargin.build(address(0), address(0), _header());
+    }
+
+    /// @dev Abstraction 1 is what Hyperliquid's ABI calls "disabled": the exit from Unified and PM.
+    function test_SetStandard_EncodesExecutingAccountAndStandardMode() public view {
+        bytes memory header = abi.encodePacked(bytes32(uint256(1)), address(0xCAFE));
+        bytes memory payload = _payloadOf(setStandard.build(address(0), address(0xBEEF), header));
+        assertEq(
+            payload,
+            hex"01000010" hex"000000000000000000000000000000000000000000000000000000000000beef"
+            hex"0000000000000000000000000000000000000000000000000000000000000001"
+        );
+    }
+
+    function test_SetStandard_RequiresExactlyTheStrategyHeader() public {
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        setStandard.build(address(0), address(this), new bytes(51));
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        setStandard.build(address(0), address(this), abi.encodePacked(_header(), uint8(3)));
+    }
+
+    function test_SetStandard_RejectsZeroAccount() public {
+        vm.expectRevert(BaseHook.ADDRESS_NOT_VALID.selector);
+        setStandard.build(address(0), address(0), _header());
+    }
+
+    /// @dev The executable form of "the mode lives in the contract, not in data": same account, same header,
+    ///      three leaves, payloads identical in the first 67 bytes and different only in the last one.
+    function test_SetAbstraction_ThreeLeavesDifferOnlyInTheModeByte() public view {
+        bytes memory header = abi.encodePacked(bytes32(uint256(1)), address(0xCAFE));
+        bytes memory pStandard = _payloadOf(setStandard.build(address(0), address(0xBEEF), header));
+        bytes memory pUnified = _payloadOf(setUnified.build(address(0), address(0xBEEF), header));
+        bytes memory pPortfolioMargin = _payloadOf(setPortfolioMargin.build(address(0), address(0xBEEF), header));
+
+        assertEq(pStandard.length, 68, "standard: 4-byte envelope + abi.encode(address, uint8)");
+        assertEq(pUnified.length, 68, "unified: 4-byte envelope + abi.encode(address, uint8)");
+        assertEq(pPortfolioMargin.length, 68, "portfolio margin: 4-byte envelope + abi.encode(address, uint8)");
+
+        for (uint256 i; i < 67; ++i) {
+            assertEq(pStandard[i], pUnified[i], "standard vs unified: prefix differs");
+            assertEq(pStandard[i], pPortfolioMargin[i], "standard vs portfolio margin: prefix differs");
+        }
+        assertEq(uint8(pStandard[67]), 1, "standard mode byte");
+        assertEq(uint8(pUnified[67]), 2, "unified mode byte");
+        assertEq(uint8(pPortfolioMargin[67]), 3, "portfolio margin mode byte");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    LEND OPERATION (ACTION 15) FIXTURES
+    //////////////////////////////////////////////////////////////*/
+
+    function _lendData(uint64 token, uint64 amountWei) internal pure returns (bytes memory) {
+        return abi.encodePacked(_header(), token, amountWei);
+    }
+
+    /// @dev Synthetic fixture from the CoreWriter action 15 specification: (uint8 op, uint64 token, uint64 wei),
+    ///      abi.encoded (three 32-byte words), op 0 = Supply. 100 bytes.
+    function test_LendSupply_Token0_EncodesSupplyTokenAndWei() public view {
+        bytes memory payload = _payloadOf(lendSupply.build(address(0), address(this), _lendData(0, 1_000_000)));
+        assertEq(
+            payload,
+            hex"0100000f" hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"00000000000000000000000000000000000000000000000000000000000f4240"
+        );
+    }
+
+    function test_LendWithdraw_Token0_EncodesWithdrawTokenAndWei() public view {
+        bytes memory payload = _payloadOf(lendWithdraw.build(address(0), address(this), _lendData(0, 1_000_000)));
+        assertEq(
+            payload,
+            hex"0100000f" hex"0000000000000000000000000000000000000000000000000000000000000001"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"00000000000000000000000000000000000000000000000000000000000f4240"
+        );
+    }
+
+    /// @dev `wei == 0` is "withdraw the full reserve balance" on HyperCore and MUST be accepted by the Withdraw leaf.
+    function test_LendWithdraw_ZeroWeiMeansWithdrawAll() public view {
+        bytes memory payload = _payloadOf(lendWithdraw.build(address(0), address(this), _lendData(0, 0)));
+        assertEq(
+            payload,
+            hex"0100000f" hex"0000000000000000000000000000000000000000000000000000000000000001"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000000"
+        );
+    }
+
+    /// @dev A non-zero token index lands in the second word: the field is real, not padding.
+    function test_LendSupply_NonZeroToken_TokenIsNotPadding() public view {
+        bytes memory payload = _payloadOf(lendSupply.build(address(0), address(this), _lendData(360, 6_778_179_200)));
+        assertEq(
+            payload,
+            hex"0100000f" hex"0000000000000000000000000000000000000000000000000000000000000000"
+            hex"0000000000000000000000000000000000000000000000000000000000000168"
+            hex"000000000000000000000000000000000000000000000000000000019402ce80"
+        );
+    }
+
+    /// @dev Supply-all is unbounded at sign time and is rejected; see the leaf's NatSpec.
+    function test_Revert_LendSupplyZeroWei() public {
+        vm.expectRevert(BaseHook.AMOUNT_NOT_VALID.selector);
+        lendSupply.build(address(0), address(this), _lendData(0, 0));
+    }
+
+    function test_Revert_LendSupplyLengthNotExact() public {
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        lendSupply.build(address(0), address(this), abi.encodePacked(_header(), uint64(0), bytes7(0)));
+        // A trailing op byte cannot be smuggled through data.
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        lendSupply.build(address(0), address(this), abi.encodePacked(_header(), uint64(0), uint64(1), uint8(1)));
+    }
+
+    function test_Revert_LendWithdrawLengthNotExact() public {
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        lendWithdraw.build(address(0), address(this), abi.encodePacked(_header(), uint64(0), bytes7(0)));
+        vm.expectRevert(BaseHyperCoreWriterHook.DATA_NOT_VALID.selector);
+        lendWithdraw.build(address(0), address(this), abi.encodePacked(_header(), uint64(0), uint64(1), uint8(0)));
+    }
+
+    /// @dev Same data through both leaves: identical except the op word (its last byte is index 4 + 31 = 35).
+    function test_LendOperation_TwoLeavesDifferOnlyInTheOpWord() public view {
+        bytes memory data = _lendData(0, 1_000_000);
+        bytes memory pSupply = _payloadOf(lendSupply.build(address(0), address(this), data));
+        bytes memory pWithdraw = _payloadOf(lendWithdraw.build(address(0), address(this), data));
+        assertEq(pSupply.length, 100, "supply: 4-byte envelope + 3 abi words");
+        assertEq(pWithdraw.length, 100, "withdraw: 4-byte envelope + 3 abi words");
+        for (uint256 i; i < 100; ++i) {
+            if (i == 35) continue;
+            assertEq(pSupply[i], pWithdraw[i], "supply vs withdraw: byte differs outside the op word");
+        }
+        assertEq(uint8(pSupply[35]), 0, "supply op");
+        assertEq(uint8(pWithdraw[35]), 1, "withdraw op");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -363,8 +533,17 @@ contract HyperCoreHooksTest is Helpers {
     /// @dev The whole point: no rewrite function exists, so the bundler cannot resize a fee rate,
     ///      an ntl or a token index during hook chaining.
     function test_S2_DeclaresSizelessAndRefusesOutflow() public view {
-        address[5] memory hooks =
-            [address(addAgent), address(classTransfer), address(sendAsset), address(builderFee), address(setUnified)];
+        address[9] memory hooks = [
+            address(addAgent),
+            address(classTransfer),
+            address(sendAsset),
+            address(builderFee),
+            address(setUnified),
+            address(setPortfolioMargin),
+            address(setStandard),
+            address(lendSupply),
+            address(lendWithdraw)
+        ];
         for (uint256 i; i < hooks.length; ++i) {
             assertTrue(
                 IERC165(hooks[i]).supportsInterface(type(ISuperHookInflowOutflow).interfaceId),
@@ -455,9 +634,9 @@ contract HyperCoreHooksTest is Helpers {
     /// @dev Before this, `BaseHyperCoreWriterHook` declared `PASSTHROUGH` for every leaf and locked it
     ///      non-virtual, so `Hook1 -> HyperCoreSendAssetHook -> Hook3(usePrevHookAmount = true)` had Hook3
     ///      silently operate on HOOK1's amount. Nothing in the chain was wrong-looking: the number was
-    ///      plausible, just stale. These two leaves now declare `TRANSFORM`, so `BaseHook._preExecute`
-    ///      writes nothing and they publish nothing of their own — see the overrides for why there is
-    ///      nothing publishable (HyperCore-unit amounts, and CoreWriter never reports).
+    ///      plausible, just stale. These four leaves declare `TRANSFORM`, so `BaseHook._preExecute` writes
+    ///      nothing and they publish nothing of their own; see the overrides for why there is nothing
+    ///      publishable (HyperCore-unit amounts, and CoreWriter never reports).
     function test_PipeMode_ValueMovingLeavesDoNotForward() public {
         PrevHookStub prev = new PrevHookStub(1234, address(0xCAFE));
 
@@ -474,6 +653,19 @@ contract HyperCoreHooksTest is Helpers {
         assertEq(sendAsset.getOutToken(address(this)), address(0), "send asset must not forward");
         sendAsset.postExecute(address(prev), address(this), saData);
         assertEq(sendAsset.getOutAmount(address(this)), 0, "and postExecute must publish nothing");
+
+        bytes memory lendData = abi.encodePacked(_header(), uint64(0), uint64(1));
+        lendSupply.preExecute(address(prev), address(this), lendData);
+        assertEq(lendSupply.getOutAmount(address(this)), 0, "lend supply must not forward");
+        assertEq(lendSupply.getOutToken(address(this)), address(0), "lend supply must not forward");
+        lendSupply.postExecute(address(prev), address(this), lendData);
+        assertEq(lendSupply.getOutAmount(address(this)), 0, "and postExecute must publish nothing");
+
+        lendWithdraw.preExecute(address(prev), address(this), lendData);
+        assertEq(lendWithdraw.getOutAmount(address(this)), 0, "lend withdraw must not forward");
+        assertEq(lendWithdraw.getOutToken(address(this)), address(0), "lend withdraw must not forward");
+        lendWithdraw.postExecute(address(prev), address(this), lendData);
+        assertEq(lendWithdraw.getOutAmount(address(this)), 0, "and postExecute must publish nothing");
     }
 
     /// @notice THE REPORTED SCENARIO, end to end, with a REAL downstream consumer rather than an
@@ -526,6 +718,12 @@ contract HyperCoreHooksTest is Helpers {
         setUnified.preExecute(address(prev), address(this), _header());
         assertEq(setUnified.getOutAmount(address(this)), 99);
         assertEq(setUnified.getOutToken(address(this)), address(0xBEEF));
+        setPortfolioMargin.preExecute(address(prev), address(this), _header());
+        assertEq(setPortfolioMargin.getOutAmount(address(this)), 99);
+        assertEq(setPortfolioMargin.getOutToken(address(this)), address(0xBEEF));
+        setStandard.preExecute(address(prev), address(this), _header());
+        assertEq(setStandard.getOutAmount(address(this)), 99);
+        assertEq(setStandard.getOutToken(address(this)), address(0xBEEF));
     }
 
     /// @dev First hook in a chain: nothing to forward, values stay zero, no revert.
@@ -560,6 +758,15 @@ contract HyperCoreHooksTest is Helpers {
         bytes memory bfData = abi.encodePacked(_header(), uint64(50), bytes20(builder));
         assertEq(builderFee.inspect(bfData), abi.encodePacked(CORE_WRITER, builder), "builderFee: coreWriter + builder");
         assertEq(setUnified.inspect(_header()), abi.encodePacked(CORE_WRITER), "setUnified: coreWriter only");
+        assertEq(
+            setPortfolioMargin.inspect(_header()), abi.encodePacked(CORE_WRITER), "setPortfolioMargin: coreWriter only"
+        );
+        assertEq(setStandard.inspect(_header()), abi.encodePacked(CORE_WRITER), "setStandard: coreWriter only");
+        bytes memory lendData = abi.encodePacked(_header(), uint64(0), uint64(1));
+        assertEq(lendSupply.inspect(lendData), abi.encodePacked(CORE_WRITER, uint64(0)), "lendSupply: writer + token");
+        assertEq(
+            lendWithdraw.inspect(lendData), abi.encodePacked(CORE_WRITER, uint64(0)), "lendWithdraw: writer + token"
+        );
     }
 }
 

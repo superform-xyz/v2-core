@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-01T11:27:52Z",
+  "generatedAt": "2026-12-01T13:45:18Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -1910,6 +1910,36 @@
       "compatibleProtocols": [
         "erc7540"
       ]
+    },
+    "HyperCoreLendWithdrawHook": {
+      "name": "HyperCore Lend Withdraw",
+      "description": "Withdraws a supplied balance from the HyperCore lending reserve back to spot",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "withdraw",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
     },
     "MorphoWithdrawHook": {
       "name": "Morpho Withdraw",
@@ -8728,6 +8758,36 @@
         "aave-v4"
       ]
     },
+    "HyperCoreLendSupplyHook": {
+      "name": "HyperCore Lend Supply",
+      "description": "Supplies a HyperCore spot balance to the token's lending reserve",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "lend",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
     "AaveV3SupplyHook": {
       "name": "Aave V3 Supply",
       "description": "Supplies assets to an Aave V3 pool",
@@ -10709,6 +10769,66 @@
         "prod": [
           "999"
         ]
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetPortfolioMarginAccountHook": {
+      "name": "HyperCore Set Portfolio Margin Account",
+      "description": "Enables Portfolio Margin for the executing account on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetStandardAccountHook": {
+      "name": "HyperCore Set Standard Account",
+      "description": "Disables account abstraction, returning the executing account to standard margining on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
       },
       "amountMeta": [],
       "sized": false,

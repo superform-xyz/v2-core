@@ -129,6 +129,10 @@ hooks:
     actionTypes: [{intent: withdraw, stage: instant}]
     legSizing: [sized]
 
+  HyperCoreLendWithdrawHook:
+    actionTypes: [{intent: withdraw, stage: instant}]
+    legSizing: []  # sizeless — wei is a HyperCore-unit uint64; 0 means withdraw-all on HyperCore
+
   MorphoWithdrawHook:
     actionTypes: [{intent: withdraw, stage: instant}]
     legSizing: [sized, sized]  # dual-slot: assets XOR shares
@@ -595,6 +599,10 @@ hooks:
     actionTypes: [{intent: lend, stage: instant}]
     legSizing: [sized]
 
+  HyperCoreLendSupplyHook:
+    actionTypes: [{intent: lend, stage: instant}]
+    legSizing: []  # sizeless — wei is a HyperCore-unit uint64, S2 decode-only (not bundler-resizable)
+
   # Aave V3 (asset-keyed, Pool from calldata)
   AaveV3SupplyHook:
     actionTypes: [{intent: lend, stage: instant}]
@@ -707,10 +715,18 @@ hooks:
     legSizing: []  # sizeless — wei is a HyperCore-unit uint64, S2 decode-only (not bundler-resizable)
 
   # ============================================================
-  # CONFIG (16 hooks) — all instant
+  # CONFIG (18 hooks) — all instant
   # ============================================================
 
   HyperCoreSetUnifiedAccountHook:
+    actionTypes: [{intent: config, stage: instant}]
+    legSizing: []
+
+  HyperCoreSetPortfolioMarginAccountHook:
+    actionTypes: [{intent: config, stage: instant}]
+    legSizing: []
+
+  HyperCoreSetStandardAccountHook:
     actionTypes: [{intent: config, stage: instant}]
     legSizing: []
 

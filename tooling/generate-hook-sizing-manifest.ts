@@ -105,6 +105,9 @@ function detectPipeMode(hookSolName: string): "transform" | "passthrough" | "sou
     if (path.basename(file) !== `${hookSolName}.sol`) continue;
     const content = fs.readFileSync(file, "utf-8");
 
+    // A leaf that explicitly overrides to TRANSFORM wins over anything its family base declares
+    // (the HyperCore value-moving leaves override BaseHyperCoreWriterHook's PASSTHROUGH this way).
+    if (/return PipeMode\.TRANSFORM/.test(content)) return "transform";
     if (content.includes("PipeMode.PASSTHROUGH")) return "passthrough";
     if (content.includes("PipeMode.SOURCE")) return "source";
 
@@ -211,6 +214,10 @@ const OVERRIDES: Record<string, Partial<ManifestEntry>> = {
   // The independent signed fee reserve must not be resized, despite its AMOUNT_POSITION constant.
   HyperCoreGasTopUpHook: { mode: "sizeless" },
   HyperCoreSetUnifiedAccountHook: { mode: "sizeless" },
+  HyperCoreSetPortfolioMarginAccountHook: { mode: "sizeless" },
+  HyperCoreSetStandardAccountHook: { mode: "sizeless" },
+  HyperCoreLendSupplyHook: { mode: "sizeless" },
+  HyperCoreLendWithdrawHook: { mode: "sizeless" },
 
   // == external hooks (amount exists but not at a static byte offset) ==
   // Amount is embedded in aggregator txData, ABI-encoded structs, or dynamic arrays.

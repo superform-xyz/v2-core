@@ -323,12 +323,17 @@ RFLR_HOOK_CONTRACTS=(
 HYPERCORE_HOOK_CONTRACTS=(
     "HyperCoreGasTopUpHook"
     "HyperCoreSetUnifiedAccountHook"
+    "HyperCoreSetPortfolioMarginAccountHook"
+    "HyperCoreSetStandardAccountHook"
+    "HyperCoreLendSupplyHook"
+    "HyperCoreLendWithdrawHook"
     "HyperCoreAddApiWalletHook"
     "HyperCoreApproveBuilderFeeHook"
     "HyperCoreSendAssetHook"
     "HyperCoreUsdClassTransferHook"
     "ApproveAndHyperCoreDepositHook"
     "HyperCorePerpPositionOracle"
+    "HyperCoreSpotOracle"
 )
 
 # SuperVault cap-bridge hook contracts (deployed via DeployV2OtherHooks, stored in generated-bytecode/)
