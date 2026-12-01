@@ -14,8 +14,9 @@ import { IHyperCoreSpotSnapshot } from "../../interfaces/accounting/IHyperCoreSp
 ///      reverts `PRECOMPILE_BAD_RETURN`.
 /// @dev Not an `IYieldSourceOracle`. A structured snapshot for an off-chain or execution-phase consumer to convert
 ///      and net; units differ from the perp oracle's (see the interface). Not for ERC-4337 validation.
-/// @dev Each read is capped at `PRECOMPILE_GAS_LIMIT`. A no-entry lending row burns the full cap, so about four
-///      of them fit a 3M small block; query only tokens expected to have entries.
+/// @dev Each read is capped at `PRECOMPILE_GAS_LIMIT`. A lending row is one strict 0x812 read (so an unknown or
+///      non-lendable token reverts) plus one lenient 0x811 read; a no-entry row burns the full cap, so about four
+///      of them fit a 3M small block. Query only tokens expected to have entries.
 contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
     /*//////////////////////////////////////////////////////////////
                                  CONSTANTS
@@ -37,6 +38,16 @@ contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
     /// @param baseToken The pair's actual base token
     error SPOT_PAIR_MISMATCH(uint64 token, uint64 spotIndex, uint64 baseToken);
 
+    /// @notice Thrown when a priced query names a pair whose quote token is not the expected one
+    /// @param spotIndex The pair the caller supplied
+    /// @param expectedQuote The quote token the caller expected
+    /// @param quoteToken The pair's actual quote token
+    error SPOT_QUOTE_MISMATCH(uint64 spotIndex, uint64 expectedQuote, uint64 quoteToken);
+
+    /// @notice Thrown when a priced pair reports a zero price
+    /// @param spotIndex The pair the caller supplied
+    error SPOT_PX_ZERO(uint64 spotIndex);
+
     /*//////////////////////////////////////////////////////////////
                               EXTERNAL VIEWS
     //////////////////////////////////////////////////////////////*/
@@ -44,7 +55,7 @@ contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
     /// @inheritdoc IHyperCoreSpotSnapshot
     function getSpotBalance(address account, uint64 token) external view returns (SpotRow memory row) {
         if (account == address(0)) revert ZERO_ADDRESS();
-        row = _spotRow(account, SpotQuery({ token: token, spotIndex: NO_SPOT_INDEX }));
+        row = _spotRow(account, SpotQuery({ token: token, spotIndex: NO_SPOT_INDEX, quoteToken: 0 }));
     }
 
     /// @inheritdoc IHyperCoreSpotSnapshot
@@ -82,7 +93,9 @@ contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
         uint256 n = tokens.length;
         snapshot.rows = new LendingRow[](n);
         for (uint256 i; i < n; ++i) {
-            // 0x811 fails for a (user, token) with no lending entry; that is an answer here, not an error
+            // strict reserve probe first: an unknown or non-lendable token reverts instead of reading as "no debt"
+            HyperCoreReadLib.borrowLendReserveState(tokens[i]);
+            // 0x811 fails for a (user, token) with no lending entry; on a real reserve that is an answer, not an error
             (bool hasEntry, HyperCoreReadLib.BorrowLendUserState memory st) =
                 HyperCoreReadLib.tryBorrowLendUserState(account, tokens[i]);
             snapshot.rows[i] = LendingRow({
@@ -133,7 +146,8 @@ contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Assemble one row: the balance, plus the pair's info and price when the query asks for it
-    /// @dev The pair's base is checked before the price is read, so a row never carries another asset's price.
+    /// @dev Base and quote are checked before the price is read, so a row never carries another asset's price or
+    ///      an unexpected denomination. A zero price reverts.
     function _spotRow(address account, SpotQuery memory q) private view returns (SpotRow memory row) {
         HyperCoreReadLib.SpotBalance memory bal = HyperCoreReadLib.spotBalance(account, q.token);
         row.token = q.token;
@@ -146,8 +160,10 @@ contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
 
         HyperCoreReadLib.SpotInfo memory info = HyperCoreReadLib.spotInfo(q.spotIndex);
         if (info.tokens[0] != q.token) revert SPOT_PAIR_MISMATCH(q.token, q.spotIndex, info.tokens[0]);
+        if (info.tokens[1] != q.quoteToken) revert SPOT_QUOTE_MISMATCH(q.spotIndex, q.quoteToken, info.tokens[1]);
         row.baseToken = info.tokens[0];
         row.quoteToken = info.tokens[1];
         row.spotPx = HyperCoreReadLib.spotPx(q.spotIndex);
+        if (row.spotPx == 0) revert SPOT_PX_ZERO(q.spotIndex);
     }
 }

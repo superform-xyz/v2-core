@@ -70,9 +70,9 @@ contract HyperCoreLendSupplyHook is BaseHyperCoreWriterHook {
     }
 
     /// @inheritdoc ISuperHookInspector
-    /// @dev The token is an index, not an address, so only the writer is surfaced.
-    function inspect(bytes calldata) external view override returns (bytes memory) {
-        return abi.encodePacked(CORE_WRITER);
+    /// @dev Writer plus the token index, so a root commits to one token rather than any index.
+    function inspect(bytes calldata data) external view override returns (bytes memory) {
+        return abi.encodePacked(CORE_WRITER, BytesLib.toUint64(data, TOKEN_POSITION));
     }
 
     /*//////////////////////////////////////////////////////////////

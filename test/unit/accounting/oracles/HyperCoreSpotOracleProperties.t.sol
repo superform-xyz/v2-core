@@ -46,8 +46,28 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         vm.mockCall(SPOT_PX, abi.encode(spotIndex), abi.encode(px));
     }
 
+    function _mockReserve(uint64 token) internal {
+        vm.mockCall(
+            BORROW_LEND_RESERVE_STATE,
+            abi.encode(token),
+            abi.encode(HyperCoreReadLib.BorrowLendReserveState(1, 2, 3, 4, 5, 6, 7, 8))
+        );
+    }
+
     function _q(uint64 token, uint64 spotIndex) internal pure returns (IHyperCoreSpotSnapshot.SpotQuery memory) {
-        return IHyperCoreSpotSnapshot.SpotQuery({ token: token, spotIndex: spotIndex });
+        return _q(token, spotIndex, 0);
+    }
+
+    function _q(
+        uint64 token,
+        uint64 spotIndex,
+        uint64 quote
+    )
+        internal
+        pure
+        returns (IHyperCoreSpotSnapshot.SpotQuery memory)
+    {
+        return IHyperCoreSpotSnapshot.SpotQuery({ token: token, spotIndex: spotIndex, quoteToken: quote });
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -71,10 +91,11 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
 
     /// @dev A priced row carries the pair's price and both pair tokens verbatim, for any values and any quote.
     function testFuzz_SpotRow_PriceAndPairVerbatim(uint64 token, uint64 spotIndex, uint64 quote, uint64 px) public {
-        vm.assume(spotIndex != NONE);
+        vm.assume(spotIndex != NONE && px != 0);
         _mockBalance(token, 1, 0, 0);
         _mockPair(spotIndex, token, quote, px);
-        IHyperCoreSpotSnapshot.SpotSnapshot memory s = oracle.getSpotSnapshot(user, _single(_q(token, spotIndex)));
+        IHyperCoreSpotSnapshot.SpotSnapshot memory s =
+            oracle.getSpotSnapshot(user, _single(_q(token, spotIndex, quote)));
         assertEq(s.rows[0].spotIndex, spotIndex);
         assertEq(s.rows[0].spotPx, px);
         assertEq(s.rows[0].baseToken, token);
@@ -88,6 +109,33 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         _mockPair(spotIndex, base, 0, 1);
         vm.expectRevert(abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_PAIR_MISMATCH.selector, token, spotIndex, base));
         oracle.getSpotSnapshot(user, _single(_q(token, spotIndex)));
+    }
+
+    /// @dev Any pair whose quote differs from the expected one is refused by name, with the actual quote reported.
+    function testFuzz_QuoteMismatch_AlwaysReverts(
+        uint64 token,
+        uint64 spotIndex,
+        uint64 quote,
+        uint64 expected
+    )
+        public
+    {
+        vm.assume(quote != expected && spotIndex != NONE);
+        _mockBalance(token, 1, 0, 0);
+        _mockPair(spotIndex, token, quote, 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_QUOTE_MISMATCH.selector, spotIndex, expected, quote)
+        );
+        oracle.getSpotSnapshot(user, _single(_q(token, spotIndex, expected)));
+    }
+
+    /// @dev A zero price never reaches a row.
+    function testFuzz_ZeroPrice_AlwaysReverts(uint64 token, uint64 spotIndex, uint64 quote) public {
+        vm.assume(spotIndex != NONE);
+        _mockBalance(token, 1, 0, 0);
+        _mockPair(spotIndex, token, quote, 0);
+        vm.expectRevert(abi.encodeWithSelector(HyperCoreSpotOracle.SPOT_PX_ZERO.selector, spotIndex));
+        oracle.getSpotSnapshot(user, _single(_q(token, spotIndex, quote)));
     }
 
     /// @dev `getSpotBalance(token)` and a one-element unpriced snapshot are the same row.
@@ -135,6 +183,7 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         for (uint256 i; i < n; ++i) {
             uint64 token = uint64(uint256(keccak256(abi.encode(seed, i))) % 5);
             tokens[i] = token;
+            _mockReserve(token);
             vm.mockCall(
                 BORROW_LEND_USER_STATE,
                 abi.encode(user, token),
@@ -201,6 +250,7 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         vm.etch(SPOT_BALANCE, type(GasBurnerAll2).runtimeCode);
         vm.etch(SPOT_PX, type(GasBurnerAll2).runtimeCode);
         vm.etch(SPOT_INFO, type(GasBurnerAll2).runtimeCode);
+        _mockReserve(0);
         vm.mockCall(
             BORROW_LEND_USER_STATE,
             abi.encode(user, uint64(0)),
@@ -227,15 +277,16 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         assertEq(oracle.getReserveState(0).ltvBps, 6);
     }
 
-    /// @dev A failing token in a lending request is a `hasEntry == false` row, the others are unaffected, and the
-    ///      failed read burned at most one gas cap (the failure path is the live "no entry" answer).
-    function testFuzz_LendingSnapshot_FailingToken_IsFalseRow_BoundedBurn(uint8 badPos, uint8 nRaw) public {
+    /// @dev A no-entry token (reserve answers, 0x811 fails) in a lending request is a `hasEntry == false` row, the
+    ///      others are unaffected, and the failed read burned at most one gas cap.
+    function testFuzz_LendingSnapshot_NoEntryToken_IsFalseRow_BoundedBurn(uint8 badPos, uint8 nRaw) public {
         uint256 n = bound(nRaw, 1, 12);
         uint256 bad = bound(badPos, 0, n - 1);
         vm.etch(BORROW_LEND_USER_STATE, type(GasBurnerAll2).runtimeCode);
         uint64[] memory tokens = new uint64[](n);
         for (uint256 i; i < n; ++i) {
             tokens[i] = uint64(i);
+            _mockReserve(uint64(i));
             if (i == bad) continue;
             vm.mockCall(
                 BORROW_LEND_USER_STATE,
@@ -259,7 +310,33 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
                 assertEq(s.rows[i].supplyValue, 4);
             }
         }
-        assertLt(used, 500_000 + 150_000 + n * 20_000, "one cap for the failed read plus bounded overhead");
+        assertLt(used, 500_000 + 150_000 + n * 30_000, "one cap for the failed read plus bounded overhead");
+    }
+
+    /// @dev A token whose reserve read fails (unknown or non-lendable) fails the whole call, wherever it sits and
+    ///      whatever 0x811 would have said.
+    function testFuzz_LendingSnapshot_NoReserveToken_FailsClosed(uint8 badPos, uint8 nRaw) public {
+        uint256 n = bound(nRaw, 1, 12);
+        uint256 bad = bound(badPos, 0, n - 1);
+        vm.etch(BORROW_LEND_RESERVE_STATE, type(GasBurnerAll2).runtimeCode);
+        uint64[] memory tokens = new uint64[](n);
+        for (uint256 i; i < n; ++i) {
+            tokens[i] = uint64(i);
+            if (i != bad) _mockReserve(uint64(i));
+            vm.mockCall(
+                BORROW_LEND_USER_STATE,
+                abi.encode(user, uint64(i)),
+                abi.encode(
+                    HyperCoreReadLib.BorrowLendUserState(
+                        HyperCoreReadLib.BasisAndValue(1, 2), HyperCoreReadLib.BasisAndValue(3, 4)
+                    )
+                )
+            );
+        }
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, BORROW_LEND_RESERVE_STATE)
+        );
+        oracle.getLendingSnapshot(user, tokens);
     }
 
     /// @dev Wrong chain, all three entry points: fail closed by name on the FIRST read each path makes.
@@ -292,7 +369,7 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
         assertEq(IHyperCoreSpotSnapshot.getSpotBalance.selector, bytes4(keccak256("getSpotBalance(address,uint64)")));
         assertEq(
             IHyperCoreSpotSnapshot.getSpotSnapshot.selector,
-            bytes4(keccak256("getSpotSnapshot(address,(uint64,uint64)[])"))
+            bytes4(keccak256("getSpotSnapshot(address,(uint64,uint64,uint64)[])"))
         );
         assertEq(
             IHyperCoreSpotSnapshot.getLendingSnapshot.selector,
@@ -305,15 +382,20 @@ contract HyperCoreSpotOraclePropertiesTest is Test {
             HyperCoreSpotOracle.SPOT_PAIR_MISMATCH.selector,
             bytes4(keccak256("SPOT_PAIR_MISMATCH(uint64,uint64,uint64)"))
         );
+        assertEq(
+            HyperCoreSpotOracle.SPOT_QUOTE_MISMATCH.selector,
+            bytes4(keccak256("SPOT_QUOTE_MISMATCH(uint64,uint64,uint64)"))
+        );
+        assertEq(HyperCoreSpotOracle.SPOT_PX_ZERO.selector, bytes4(keccak256("SPOT_PX_ZERO(uint64)")));
     }
 
     function test_NoSpotIndex_IsMaxUint64() public view {
         assertEq(oracle.NO_SPOT_INDEX(), type(uint64).max);
     }
 
-    /// @dev A sentinel-adjacent pair index is a real index, not a second sentinel.
-    function test_SpotIndex_MaxMinusOne_IsPriced() public {
-        uint64 idx = type(uint64).max - 1;
+    /// @dev The largest index in the precompile's uint32 domain is a real index, not a sentinel.
+    function test_SpotIndex_MaxUint32_IsPriced() public {
+        uint64 idx = type(uint32).max;
         _mockBalance(9, 1, 0, 0);
         _mockPair(idx, 9, 0, 77);
         assertEq(oracle.getSpotSnapshot(user, _single(_q(9, idx))).rows[0].spotPx, 77);
