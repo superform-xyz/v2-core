@@ -14,8 +14,9 @@ pragma solidity 0.8.30;
 ///      reserve exists, `getReserveState(token).oraclePx` is the more robust price.
 /// @dev `getLendingSnapshot` first reads the token's reserve (0x812, strict), so an unknown or non-lendable token
 ///      reverts. Only then is 0x811 read leniently: it fails for an (account, token) with no lending entry, so each
-///      row carries `hasEntry`. False means a real reserve with no entry for this account; do not read the value
-///      fields of such a row. A false row still burns the full per-read gas cap. Everything else fails closed
+///      row carries `hasEntry`. False means "no entry, or 0x811 did not answer" (a 0x811-only fault or the gas cap
+///      look the same); do not read the value fields of such a row, and corroborate liabilities off-chain before
+///      netting them into a NAV. A false row still burns the full per-read gas cap. Everything else fails closed
 ///      (`PRECOMPILE_CALL_FAILED`, `PRECOMPILE_BAD_RETURN`, `INSUFFICIENT_GAS`), with no partial snapshot.
 /// @dev Values are HyperCore state as of block construction, so a CoreWriter action in the same transaction is
 ///      not visible yet. Not for ERC-4337 validation (ERC-7562). No precompile reports the account's abstraction
@@ -63,8 +64,9 @@ interface IHyperCoreSpotSnapshot {
 
     /// @notice One lending row for an account and token, token wei.
     /// @param token Token index as supplied
-    /// @param hasEntry Whether the account has a lending entry on this reserve. The reserve itself is verified
-    ///        first, so false means "no entry", never "unknown token"; the value fields are zero and must not be read
+    /// @param hasEntry Whether 0x811 answered for this (account, token). The reserve is verified first, so false
+    ///        means "no entry, or 0x811 did not answer", never "unknown token"; the value fields are zero and must
+    ///        not be read
     /// @param borrowBasis Borrow principal basis
     /// @param borrowValue Borrow value including accrued interest
     /// @param supplyBasis Supply principal basis
