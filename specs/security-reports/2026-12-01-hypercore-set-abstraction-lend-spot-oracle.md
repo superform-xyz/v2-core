@@ -1,7 +1,7 @@
 # Security Analysis Report
 
 ## Metadata
-- **Target:** PR #1057 (`cosmin-hypercore-pm-lend-spot-oracle` → `dev`), re-run after the first external review. Scope is the PR diff against `dev`: `src/hooks/hypercore/HyperCoreSetUnifiedAccountHook.sol` (from #1056), `HyperCoreSetPortfolioMarginAccountHook.sol`, `HyperCoreSetStandardAccountHook.sol`, `HyperCoreLendSupplyHook.sol`, `HyperCoreLendWithdrawHook.sol`, `BaseHyperCoreWriterHook.sol`, `src/vendor/hyperliquid/HyperCoreReadLib.sol`, `src/interfaces/accounting/IHyperCoreSpotSnapshot.sol`, `src/accounting/oracles/HyperCoreSpotOracle.sol`, deploy wiring in `script/DeployV2OtherHooks.s.sol` and `script/run/verify/verify_v2_staging_prod.sh`.
+- **Target:** PR #1057 (`cosmin-hypercore-pm-lend-spot-oracle` → `dev`, rebased on the squash-merged #1056), re-run after the external reviews. Scope is the PR diff against `dev`: `src/hooks/hypercore/HyperCoreSetUnifiedAccountHook.sol` (from #1056), `HyperCoreSetPortfolioMarginAccountHook.sol`, `HyperCoreSetStandardAccountHook.sol`, `HyperCoreLendSupplyHook.sol`, `HyperCoreLendWithdrawHook.sol`, `BaseHyperCoreWriterHook.sol`, `src/vendor/hyperliquid/HyperCoreReadLib.sol`, `src/interfaces/accounting/IHyperCoreSpotSnapshot.sol`, `src/accounting/oracles/HyperCoreSpotOracle.sol`, deploy wiring in `script/DeployV2OtherHooks.s.sol` and `script/run/verify/verify_v2_staging_prod.sh`.
 - **Mode:** review (inline scan + vulnerability database, coding standards and external research agents), plus the findings of the first external review on 6d3222b1.
 - **Date:** 2026-12-01
 - **Contract Types Detected:** general (ERC-7579 executor hooks emitting fire-and-forget CoreWriter actions; zero-storage read-only oracle over HyperCore read precompiles).
@@ -13,8 +13,8 @@
 |----------|-------|-------------|
 | P0 Critical | 0 | Yes |
 | P1 High | 0 | Yes |
-| P2 Medium | 1 (fixed) + 3 operational | No |
-| P3 Low | 5 external (4 fixed, 1 noted) + 4 internal | No |
+| P2 Medium | 1 (fixed) | No |
+| P3 Low | 5 external (4 fixed, 1 noted) + 7 internal residuals | No |
 
 ## Verdict
 **PASS** after fixes. No P0 or P1. The one P2 code finding (fail-open lending snapshot) is fixed in this head.
@@ -47,17 +47,6 @@ None found.
 - **Fix applied:** each row now calls `HyperCoreReadLib.borrowLendReserveState(token)` (strict, 0x812) before the lenient read. Unknown and non-reserve tokens revert `PRECOMPILE_CALL_FAILED(0x812)`; `hasEntry == false` is reserved for a real reserve with no entry for the account. NatSpec aligned ("do not read the value fields when `hasEntry` is false"). Tests added: unknown token, non-reserve token (PURR), valid reserve with no entry, probe-precedes-read, fuzzed position of the failing token.
 - **Cost:** one extra 256-byte read per lending row.
 
-### P2-2 Mode-dependent silent refusals the hooks cannot observe (operational)
-- **File:** mode and lend leaves
-- **Description:** CoreWriter enqueues and never reports. PM can only be enabled on a flat account; disabling an abstracted mode is refused while positions/orders/TWAPs are open (observed for Unified); class transfer, `spotSend` and `usdSend` are rejected under Unified (expected for PM, unverified); PM falls back to non-PM behaviour at its caps; 50k actions/day. None of it is visible on the EVM.
-- **Mitigation:** typed leaf per action, constant mode/op, exact data length, NatSpec on every leaf. Off-chain: a mode leaf gets its own user op; dependent legs are signed only after an info-API `userAbstraction` check.
-
-### P2-3 Read-after-write staleness inside one user op (operational)
-- Precompile values are HyperCore state as of block construction. Documented on the interface; consumers must not use a snapshot to confirm an action from the same op.
-
-### P2-4 HyperCore-unit amounts on the write side (operational)
-- `amountWei` is raw Core units (`weiDecimals` per token). Tamper-proof on-chain; intent builders derive it from `getTokenInfo(token).weiDecimals`.
-
 ## P3 Findings
 
 ### P3-1 Quote token not pinned; `spotPx` passed through raw (external review, FIXED)
@@ -86,6 +75,17 @@ None found.
 
 ### P3-9 Intent replay of a persistent mode change
 - A late-executed intent with a mode leaf enables PM on an account whose operator no longer wants it. Policy: short deadlines on roots containing a mode leaf.
+
+### P3-10 Mode-dependent silent refusals the hooks cannot observe (operational residual)
+- **File:** mode and lend leaves
+- **Description:** CoreWriter enqueues and never reports. PM can only be enabled on a flat account; disabling an abstracted mode is refused while positions/orders/TWAPs are open (observed for Unified); class transfer, `spotSend` and `usdSend` are rejected under Unified (expected for PM, unverified); PM falls back to non-PM behaviour at its caps; 50k actions/day. None of it is visible on the EVM.
+- **Mitigation:** typed leaf per action, constant mode/op, exact data length, NatSpec on every leaf. Off-chain: a mode leaf gets its own user op; dependent legs are signed only after an info-API `userAbstraction` check.
+
+### P3-11 Read-after-write staleness inside one user op (operational residual)
+- Precompile values are HyperCore state as of block construction. Documented on the interface; consumers must not use a snapshot to confirm an action from the same op.
+
+### P3-12 HyperCore-unit amounts on the write side (operational residual)
+- `amountWei` is raw Core units (`weiDecimals` per token). Tamper-proof on-chain; intent builders derive it from `getTokenInfo(token).weiDecimals`.
 
 ## Attack Surface Summary
 - **External entry points:** `build`/`preExecute`/`postExecute`/`inspect` on the five leaves (executed by the smart account through SuperExecutor); the five oracle views (permissionless, zero storage).
