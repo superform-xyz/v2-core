@@ -385,6 +385,10 @@ amountMeta:
   HyperCoreSendAssetHook: []
   HyperCoreApproveBuilderFeeHook: []
   HyperCoreSetUnifiedAccountHook: []
+  HyperCoreSetPortfolioMarginAccountHook: []
+  HyperCoreSetStandardAccountHook: []
+  HyperCoreLendSupplyHook: []
+  HyperCoreLendWithdrawHook: []
   HyperCoreGasTopUpHook: []
   # Compound (dual amount)
   MorphoSupplyAndBorrowHook: [{direction: IN, denomination: TOKEN}, {direction: OUT, denomination: TOKEN}]
@@ -494,6 +498,10 @@ sizelessHooks:
   - HyperCoreSendAssetHook
   - HyperCoreApproveBuilderFeeHook
   - HyperCoreSetUnifiedAccountHook
+  - HyperCoreSetPortfolioMarginAccountHook
+  - HyperCoreSetStandardAccountHook
+  - HyperCoreLendSupplyHook
+  - HyperCoreLendWithdrawHook
   - HyperCoreGasTopUpHook
 
 # ── Per-instance deployments ───────────────────────────────────────────────────

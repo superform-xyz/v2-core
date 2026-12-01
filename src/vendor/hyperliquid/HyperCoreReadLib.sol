@@ -7,13 +7,15 @@ pragma solidity 0.8.30;
 /// @dev The read precompiles take RAW `abi.encode(args)` — there is NO 4-byte function selector — and return
 ///      abi-encoded values that match the latest HyperCore state at the time the EVM block was constructed.
 ///      That is why this is a library of low-level calls and not a Solidity `interface`: an interface call
-///      would prepend a selector and every read would fail. Gas is `2000 + 65 * (inputLen + outputLen)`.
+///      would prepend a selector and every read would fail. Documented gas is `2000 + 65 * (inputLen + outputLen)`;
+///      measured live it is about half of that.
 /// @dev INVALID INPUT (e.g. an unknown perp index) makes the precompile fail AND consume all gas forwarded to
 ///      the call frame. Every read therefore forwards at most `PRECOMPILE_GAS_LIMIT`, which bounds the burn an
-///      on-chain caller can suffer while leaving ~24x headroom over the most expensive documented read, and every
+///      on-chain caller can suffer while leaving >13x headroom over the most expensive documented read, and every
 ///      read first requires the caller to hold `MIN_CALLER_GAS` so the cap is actually forwarded (EIP-150 would
 ///      otherwise clamp it silently and a VALID read could run out of gas and look like an invalid index). A
-///      failure is still terminal for the read (fail closed, no fallback). Addresses are protocol constants on 999/998.
+///      failure is terminal for every read except `tryBorrowLendUserState`, the one reader whose failure is a
+///      normal live answer ("no lending entry") and is reported instead. Addresses are protocol constants on 999/998.
 /// @dev DECIMALS: value figures (`entryNtl`, `isolatedRawUsd`, `withdrawable`, every margin-summary field) have 6
 ///      decimals and are denominated in the perp dex's COLLATERAL TOKEN (USDC on dex 0; builder dexes may use
 ///      USDH, USDE, USDT0, …). Prices (`markPx`, `oraclePx`) carry `6 - szDecimals` decimals. `szi` is
@@ -41,14 +43,25 @@ library HyperCoreReadLib {
     ///      builder dexes from index 7 upward (>= 70000) are unreachable through the uint16 `position`; `position2`
     ///      is required, not stylistic. The precompile decides which indices exist; nothing is validated here.
     address internal constant POSITION2_PRECOMPILE = 0x0000000000000000000000000000000000000813;
+    /// @notice `spotBalance(address user, uint64 token) -> SpotBalance` (total, hold, entryNtl), token wei
+    address internal constant SPOT_BALANCE_PRECOMPILE = 0x0000000000000000000000000000000000000801;
+    /// @notice `spotPx(uint64 spotIndex) -> uint64` spot pair price, `8 - szDecimals(base)` decimals in the quote token
+    address internal constant SPOT_PX_PRECOMPILE = 0x0000000000000000000000000000000000000808;
+    /// @notice `spotInfo(uint64 spotIndex) -> SpotInfo` (name, [base, quote] token indices)
+    address internal constant SPOT_INFO_PRECOMPILE = 0x000000000000000000000000000000000000080b;
+    /// @notice `borrowLendUserState(address user, uint64 token) -> BorrowLendUserState` (borrow and supply,
+    ///         basis and value)
+    address internal constant BORROW_LEND_USER_STATE_PRECOMPILE = 0x0000000000000000000000000000000000000811;
+    /// @notice `borrowLendReserveState(uint64 token) -> BorrowLendReserveState` (rates, utilisation, LTV, totals)
+    address internal constant BORROW_LEND_RESERVE_STATE_PRECOMPILE = 0x0000000000000000000000000000000000000812;
+    /// @notice `tokenInfo(uint64 token) -> TokenInfo` (name, base-side spot pairs, decimals, EVM contract)
+    address internal constant TOKEN_INFO_PRECOMPILE = 0x000000000000000000000000000000000000080C;
 
     /// @notice Gas forwarded to every precompile read — a ceiling, not a floor
-    /// @dev Documented cost of the most expensive read (`perpAssetInfo`, 32-byte input, 256-byte output) is
-    ///      2000 + 65 * 288 = 20,720 (~24x headroom; measured live frames are 3.7k–11.1k, so real headroom is
-    ///      larger). The cap bounds the worst-case burn on an invalid index to this amount per read instead of
-    ///      63/64 of the caller's frame (measured: 500,503 with the cap vs 29.5M of 30M without), so an on-chain
-    ///      consumer that still has more than the cap available can safely try/catch the oracle. If Hyperliquid
-    ///      ever reprices beyond it the read fails closed by name rather than returning garbage.
+    /// @dev The most expensive documented read (`tokenInfo` for HYPE, 512-byte output) costs 2000 + 65 * 544 =
+    ///      37,360, so there is >13x headroom. The cap bounds the burn on an invalid index to this amount per read
+    ///      instead of 63/64 of the caller's frame. If Hyperliquid ever reprices beyond it the strict readers fail
+    ///      closed (`tryBorrowLendUserState` reports `hasEntry == false` instead).
     uint256 internal constant PRECOMPILE_GAS_LIMIT = 500_000;
 
     /// @notice Minimum gas the caller must have left before a read
@@ -64,6 +77,15 @@ library HyperCoreReadLib {
     uint256 private constant POSITION_LEN = 160;
     uint256 private constant MARGIN_SUMMARY_LEN = 128;
     uint256 private constant PERP_ASSET_INFO_MIN_LEN = 224;
+    uint256 private constant SPOT_BALANCE_LEN = 96;
+    /// @dev `SpotInfo` is dynamic (string): offset word + name offset + 2 inline `uint64[2]` words + string length
+    ///      word = 160 bytes with an empty name.
+    uint256 private constant SPOT_INFO_MIN_LEN = 160;
+    uint256 private constant BORROW_LEND_USER_STATE_LEN = 128;
+    uint256 private constant BORROW_LEND_RESERVE_STATE_LEN = 256;
+    /// @dev `TokenInfo` is dynamic (string + uint64[]): offset word + 8 head words + name length word + spots
+    ///      length word = 352 bytes with an empty name and no pairs (live: USDC 384, HYPE 512).
+    uint256 private constant TOKEN_INFO_MIN_LEN = 352;
 
     /*//////////////////////////////////////////////////////////////
                                RETURN TYPES
@@ -108,6 +130,84 @@ library HyperCoreReadLib {
         uint64 marginUsed;
         uint64 ntlPos;
         int64 rawUsd;
+    }
+
+    /// @notice `spotBalance` output. All-static tuple, 96 bytes on the wire. Amounts are token wei
+    ///         (`weiDecimals` from `tokenInfo`; 8 for USDC and HYPE), not the 6-dp perp USD unit.
+    /// @param total Total spot balance of the token, token wei
+    /// @param hold Portion of `total` locked by resting orders, token wei
+    /// @param entryNtl Entry notional as HyperCore reports it
+    struct SpotBalance {
+        uint64 total;
+        uint64 hold;
+        uint64 entryNtl;
+    }
+
+    /// @notice `spotInfo` output. Contains a `string`, so it is struct-wrapped on the wire (leading offset word).
+    /// @param name Pair name as HyperCore reports it
+    /// @param tokens `[base, quote]` token indices of the pair
+    struct SpotInfo {
+        string name;
+        uint64[2] tokens;
+    }
+
+    /// @notice One side of the lending book for a user and token
+    /// @param basis Principal basis as HyperCore tracks it, token wei
+    /// @param value Current value including accrued interest, token wei
+    struct BasisAndValue {
+        uint64 basis;
+        uint64 value;
+    }
+
+    /// @notice `borrowLendUserState` output. All-static nested tuple, 128 bytes on the wire.
+    /// @param borrow What the user owes on `token`
+    /// @param supply What the user has supplied to the `token` reserve
+    struct BorrowLendUserState {
+        BasisAndValue borrow;
+        BasisAndValue supply;
+    }
+
+    /// @notice `tokenInfo` output. Contains a `string` and a dynamic array, so it is struct-wrapped on the wire.
+    /// @param name Token name as HyperCore reports it
+    /// @param spots Spot pair indices in which the token is the base (USDC's list is empty: it only quotes)
+    /// @param deployerTradingFeeShare Deployer fee share as HyperCore reports it
+    /// @param deployer Token deployer
+    /// @param evmContract Linked HyperEVM contract, zero when none. For USDC this is the deposit gateway, not the
+    ///        ERC-20; for native HYPE it is zero.
+    /// @param szDecimals Size decimals; spot prices carry `8 - szDecimals` decimals
+    /// @param weiDecimals Decimals of HyperCore balances of this token (8 for USDC and HYPE; most tokens differ)
+    /// @param evmExtraWeiDecimals EVM decimals of the linked contract minus `weiDecimals` (-2 for USDC); 0 when
+    ///        nothing is linked, so it says nothing about native HYPE's EVM decimals
+    struct TokenInfo {
+        string name;
+        uint64[] spots;
+        uint64 deployerTradingFeeShare;
+        address deployer;
+        address evmContract;
+        uint8 szDecimals;
+        uint8 weiDecimals;
+        int8 evmExtraWeiDecimals;
+    }
+
+    /// @notice `borrowLendReserveState` output. All-static tuple, 256 bytes on the wire.
+    /// @param borrowYearlyRateBps Current yearly borrow rate, bps
+    /// @param supplyYearlyRateBps Current yearly supply rate, bps
+    /// @param balance Reserve balance, token wei
+    /// @param utilizationBps Reserve utilisation, bps
+    /// @param oraclePx Reserve oracle price of the token, `8 - szDecimals(token)` decimals, same convention as
+    ///        `spotPx`
+    /// @param ltvBps Collateral LTV of the token, bps
+    /// @param totalSupplied Total supplied to the reserve, token wei
+    /// @param totalBorrowed Total borrowed from the reserve, token wei
+    struct BorrowLendReserveState {
+        uint64 borrowYearlyRateBps;
+        uint64 supplyYearlyRateBps;
+        uint64 balance;
+        uint64 utilizationBps;
+        uint64 oraclePx;
+        uint64 ltvBps;
+        uint64 totalSupplied;
+        uint64 totalBorrowed;
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -190,6 +290,72 @@ library HyperCoreReadLib {
         return abi.decode(_staticcall(CORE_USER_EXISTS_PRECOMPILE, abi.encode(user), WORD, true), (bool));
     }
 
+    /// @notice Reads `user`'s spot balance of `token`, token wei
+    /// @dev A token the user never held returns zeros without reverting; an unknown token index reverts.
+    function spotBalance(address user, uint64 token) internal view returns (SpotBalance memory) {
+        return abi.decode(
+            _staticcall(SPOT_BALANCE_PRECOMPILE, abi.encode(user, token), SPOT_BALANCE_LEN, true), (SpotBalance)
+        );
+    }
+
+    /// @notice Reads the price of spot pair `spotIndex`, `8 - szDecimals(base)` decimals in the pair's quote token
+    /// @dev Indexed by spot pair, not by token; `spotInfo` says which tokens a pair prices. L1Read declares the
+    ///      index `uint32`; `uint64` here is wire-identical and the precompile rejects anything >= 2^32.
+    function spotPx(uint64 spotIndex) internal view returns (uint64) {
+        return abi.decode(_staticcall(SPOT_PX_PRECOMPILE, abi.encode(spotIndex), WORD, true), (uint64));
+    }
+
+    /// @notice Reads the static info of spot pair `spotIndex`
+    /// @dev Index type as for `spotPx`: `uint32` in L1Read, `uint64` here, wire-identical.
+    function spotInfo(uint64 spotIndex) internal view returns (SpotInfo memory) {
+        return
+            abi.decode(_staticcall(SPOT_INFO_PRECOMPILE, abi.encode(spotIndex), SPOT_INFO_MIN_LEN, false), (SpotInfo));
+    }
+
+    /// @notice Reads `user`'s borrow and supply on the `token` lending reserve, token wei
+    /// @dev The precompile fails (consuming the forwarded gas) for any (user, token) with no lending entry, the
+    ///      same way it fails for an unknown token. Use `tryBorrowLendUserState` when "no entry" is expected.
+    function borrowLendUserState(address user, uint64 token) internal view returns (BorrowLendUserState memory) {
+        return abi.decode(
+            _staticcall(BORROW_LEND_USER_STATE_PRECOMPILE, abi.encode(user, token), BORROW_LEND_USER_STATE_LEN, true),
+            (BorrowLendUserState)
+        );
+    }
+
+    /// @notice Like `borrowLendUserState`, but a precompile failure is reported as `hasEntry == false` with zeros
+    ///         instead of reverting
+    /// @dev The one tolerated precompile failure: live it is the normal answer for an account with no lending
+    ///      entry and cannot be told apart from bad input. Still costs the full cap on failure, still requires
+    ///      `MIN_CALLER_GAS`, and still reverts `PRECOMPILE_BAD_RETURN` on a wrong length (wrong chain).
+    function tryBorrowLendUserState(
+        address user,
+        uint64 token
+    )
+        internal
+        view
+        returns (bool hasEntry, BorrowLendUserState memory state)
+    {
+        bytes memory ret;
+        (hasEntry, ret) =
+            _tryStaticcall(BORROW_LEND_USER_STATE_PRECOMPILE, abi.encode(user, token), BORROW_LEND_USER_STATE_LEN);
+        if (hasEntry) state = abi.decode(ret, (BorrowLendUserState));
+    }
+
+    /// @notice Reads the `token` lending reserve's rates, utilisation, LTV and totals
+    function borrowLendReserveState(uint64 token) internal view returns (BorrowLendReserveState memory) {
+        return abi.decode(
+            _staticcall(BORROW_LEND_RESERVE_STATE_PRECOMPILE, abi.encode(token), BORROW_LEND_RESERVE_STATE_LEN, true),
+            (BorrowLendReserveState)
+        );
+    }
+
+    /// @notice Reads the static info of `token`
+    /// @dev Output grows with the token's base-side pair count; live no token has more than 4, and the per-read
+    ///      cap bounds a caller-chosen index to one cap plus decoding.
+    function tokenInfo(uint64 token) internal view returns (TokenInfo memory) {
+        return abi.decode(_staticcall(TOKEN_INFO_PRECOMPILE, abi.encode(token), TOKEN_INFO_MIN_LEN, false), (TokenInfo));
+    }
+
     /*//////////////////////////////////////////////////////////////
                                  INTERNAL
     //////////////////////////////////////////////////////////////*/
@@ -220,5 +386,23 @@ library HyperCoreReadLib {
         if (exact ? ret.length != expectedLen : ret.length < expectedLen) {
             revert PRECOMPILE_BAD_RETURN(precompile, ret.length);
         }
+    }
+
+    /// @notice `_staticcall` that reports a precompile failure instead of reverting on it
+    /// @dev Same floor, cap and length check as `_staticcall`; only the `!ok` branch differs.
+    function _tryStaticcall(
+        address precompile,
+        bytes memory input,
+        uint256 expectedLen
+    )
+        private
+        view
+        returns (bool ok, bytes memory ret)
+    {
+        uint256 available = gasleft();
+        if (available < MIN_CALLER_GAS) revert INSUFFICIENT_GAS(available, MIN_CALLER_GAS);
+        (ok, ret) = precompile.staticcall{ gas: PRECOMPILE_GAS_LIMIT }(input);
+        if (!ok) return (false, ret);
+        if (ret.length != expectedLen) revert PRECOMPILE_BAD_RETURN(precompile, ret.length);
     }
 }

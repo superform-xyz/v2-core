@@ -100,6 +100,11 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         address hyperCorePerpPositionOracle;
         address hyperCoreGasTopUpHook;
         address hyperCoreSetUnifiedAccountHook;
+        address hyperCoreSetPortfolioMarginAccountHook;
+        address hyperCoreSetStandardAccountHook;
+        address hyperCoreLendSupplyHook;
+        address hyperCoreLendWithdrawHook;
+        address hyperCoreSpotOracle;
     }
 
     struct GyldHookAddresses {
@@ -1743,7 +1748,7 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
     function _deployHyperCoreHooks(uint64 chainId, uint256 env) internal returns (HyperCoreHookAddresses memory) {
         HyperCoreHookAddresses memory hookAddresses;
 
-        uint256 len = 8;
+        uint256 len = 13;
         HookDeployment[] memory hooks = new HookDeployment[](len);
         address[] memory addresses = new address[](len);
 
@@ -1797,6 +1802,28 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
             "",
             abi.encodePacked(__getOtherHooksBytecode("HyperCoreSetUnifiedAccountHook", env), coreWriterArg)
         );
+        hooks[8] = HookDeployment(
+            HYPERCORE_SET_PORTFOLIO_MARGIN_ACCOUNT_HOOK_KEY,
+            "",
+            abi.encodePacked(__getOtherHooksBytecode("HyperCoreSetPortfolioMarginAccountHook", env), coreWriterArg)
+        );
+        hooks[9] = HookDeployment(
+            HYPERCORE_SET_STANDARD_ACCOUNT_HOOK_KEY,
+            "",
+            abi.encodePacked(__getOtherHooksBytecode("HyperCoreSetStandardAccountHook", env), coreWriterArg)
+        );
+        hooks[10] = HookDeployment(
+            HYPERCORE_LEND_SUPPLY_HOOK_KEY,
+            "",
+            abi.encodePacked(__getOtherHooksBytecode("HyperCoreLendSupplyHook", env), coreWriterArg)
+        );
+        hooks[11] = HookDeployment(
+            HYPERCORE_LEND_WITHDRAW_HOOK_KEY,
+            "",
+            abi.encodePacked(__getOtherHooksBytecode("HyperCoreLendWithdrawHook", env), coreWriterArg)
+        );
+        // Read-only spot oracle: no constructor args (precompile addresses are protocol constants).
+        hooks[12] = HookDeployment(HYPERCORE_SPOT_ORACLE_KEY, "", __getOtherHooksBytecode("HyperCoreSpotOracle", env));
 
         for (uint256 i = 0; i < len; ++i) {
             HookDeployment memory hook = hooks[i];
@@ -1812,6 +1839,11 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         hookAddresses.hyperCorePerpPositionOracle = addresses[5];
         hookAddresses.hyperCoreGasTopUpHook = addresses[6];
         hookAddresses.hyperCoreSetUnifiedAccountHook = addresses[7];
+        hookAddresses.hyperCoreSetPortfolioMarginAccountHook = addresses[8];
+        hookAddresses.hyperCoreSetStandardAccountHook = addresses[9];
+        hookAddresses.hyperCoreLendSupplyHook = addresses[10];
+        hookAddresses.hyperCoreLendWithdrawHook = addresses[11];
+        hookAddresses.hyperCoreSpotOracle = addresses[12];
 
         require(hookAddresses.hyperCoreAddApiWalletHook != address(0), "HyperCoreAddApiWalletHook not assigned");
         require(hookAddresses.hyperCoreUsdClassTransferHook != address(0), "HyperCoreUsdClassTransferHook not assigned");
@@ -1828,6 +1860,16 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         require(
             hookAddresses.hyperCoreSetUnifiedAccountHook != address(0), "HyperCoreSetUnifiedAccountHook not assigned"
         );
+        require(
+            hookAddresses.hyperCoreSetPortfolioMarginAccountHook != address(0),
+            "HyperCoreSetPortfolioMarginAccountHook not assigned"
+        );
+        require(
+            hookAddresses.hyperCoreSetStandardAccountHook != address(0), "HyperCoreSetStandardAccountHook not assigned"
+        );
+        require(hookAddresses.hyperCoreLendSupplyHook != address(0), "HyperCoreLendSupplyHook not assigned");
+        require(hookAddresses.hyperCoreLendWithdrawHook != address(0), "HyperCoreLendWithdrawHook not assigned");
+        require(hookAddresses.hyperCoreSpotOracle != address(0), "HyperCoreSpotOracle not assigned");
 
         console2.log("All HyperCore hooks deployed and validated successfully.");
 

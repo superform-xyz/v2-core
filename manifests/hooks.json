@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-07T03:03:24Z",
+  "generatedAt": "2026-11-30T13:32:35Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -1910,6 +1910,36 @@
       "compatibleProtocols": [
         "erc7540"
       ]
+    },
+    "HyperCoreLendWithdrawHook": {
+      "name": "HyperCore Lend Withdraw",
+      "description": "Withdraws a supplied balance from the HyperCore lending reserve back to spot",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "withdraw",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
     },
     "MorphoWithdrawHook": {
       "name": "Morpho Withdraw",
@@ -5754,8 +5784,7 @@
         "staging": {
           "1": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "56": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
-          "4663": "0xb1bb1D0CEf4F3939DfbDa0e3484c8A24cA61c947",
-          "5042": "0xBf8d32Ea5FE082Faae6aB3dF2E12954E4Be64557",
+          "4663": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "8453": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "42161": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "43114": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6"
@@ -5764,12 +5793,11 @@
           "1": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "10": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "56": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
-          "100": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
+          "100": "0x288b70f80a2ac87Cd53c4849fD49aE6cECefC181",
           "130": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "137": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "146": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
-          "4663": "0xf407Dc680d754cDfd089225fcA3FEaC759085c61",
-          "5042": "0x93312a04240Aff8A372a00568ed8e9bCd1852d12",
+          "4663": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "8453": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "42161": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "43114": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
@@ -5781,7 +5809,6 @@
           "1",
           "56",
           "4663",
-          "5042",
           "8453",
           "42161",
           "43114"
@@ -5795,7 +5822,6 @@
           "137",
           "146",
           "4663",
-          "5042",
           "8453",
           "42161",
           "43114",
@@ -6482,19 +6508,19 @@
           "43114": "0xc27b4862524Fe155c634762dE92A1Ea4c9750f78"
         },
         "prod": {
-          "1": "0x357D4080fd4b18018caaec65eE2b9a4eacaE4C88",
-          "10": "0x4EbcD078CA9714F6e912632DCC786581b34964a6",
-          "56": "0x2c695b12d029f687e84bd9dA237F23Be44e10093",
-          "130": "0x02b9cdAd0618A24F24673dE45Ac26bec46cB6660",
-          "137": "0xe1835Dc18F06454b1e39583a699a7a77714A4E35",
-          "480": "0x02b9cdAd0618A24F24673dE45Ac26bec46cB6660",
-          "999": "0xC8D27842e62465488581881a3Ee1aF7d695C7002",
-          "4663": "0x60bdaCb1336805C698299240269ce1243b523Ddb",
-          "5042": "0x2D6e9d7E91f68d7f2a8bbF232802852cB654d6f9",
-          "8453": "0x02b9cdAd0618A24F24673dE45Ac26bec46cB6660",
-          "42161": "0xcf18eedCaAB7e8a92c7c861d9D90f32a9B5ed63e",
-          "43114": "0x041BafdE4aB613f76dEF637EF69789C6A7B34B96",
-          "59144": "0xfd897A678758F9C1408dF20aAF397A3836908dbB"
+          "1": "0x3FD1C727867f1733759D77B9Fb3395A8beA067ca",
+          "10": "0x468e3c9bC33bC8705a8173523325CF55607fCf99",
+          "56": "0xA9A45b39fA698B84bDFfD015A4684DEd94aeFDf2",
+          "130": "0xdbF538F10A25D146ede5EB1CFacb974bfaf01dC1",
+          "137": "0x9058885dEBb03bb51D054418ed147Bb0Eca939d6",
+          "480": "0xdbF538F10A25D146ede5EB1CFacb974bfaf01dC1",
+          "999": "0x8C6aB0ef88F855A991033d9De37F9e06905Ab61B",
+          "4663": "0xB3d909e1837056dF6cadb7529c74E7400B87006C",
+          "5042": "0xC16409b87e539106BE1A0315070b382Af85f4C71",
+          "8453": "0xdbF538F10A25D146ede5EB1CFacb974bfaf01dC1",
+          "42161": "0x4Fabd852bbffB6A3315eC3Fb8b04f2F03D3a3125",
+          "43114": "0x3e293A35249cD8DCc6B37a2d21aA48cbac5D51A7",
+          "59144": "0xa871006d3a162d712D765112491A25c44Cf68324"
         }
       },
       "availableChains": {
@@ -6568,19 +6594,19 @@
           "43114": "0x690202faDC96B977c5EC4830090b912d2cbFb7Ad"
         },
         "prod": {
-          "1": "0x38C1fA40015FCBb8AFF48CfA72551075c3c80038",
-          "10": "0x5301ECC4244483252Ab829b9f9967Bf2f58d966E",
-          "56": "0xF7A24BDE0D0b63f4dDD3f7a59258e9b422CF5CF6",
-          "130": "0x3afB1353c614eeC79bd6457518Fc7b07A5759F78",
-          "137": "0x1e7768BFcF05EbC668DF2d4c1EDD64d7a69f852B",
-          "480": "0x3afB1353c614eeC79bd6457518Fc7b07A5759F78",
-          "999": "0x0924Ab16095A41ae9402cf2898CbE415CBc1aD97",
-          "4663": "0x0FAFA7460881C154c14D029154462DC05BaF9099",
-          "5042": "0x59cfb64C9324799bbac6B99b0f9Cb11Ddc77ebCd",
-          "8453": "0x3afB1353c614eeC79bd6457518Fc7b07A5759F78",
-          "42161": "0x9917438B5867a67Ed61F23Cf11F51343Ff49DE83",
-          "43114": "0x898Bc691270CE23758b982A870c3644ADEf802e0",
-          "59144": "0x67644A57e6B688e75E3691Cc979D9175c936Fb93"
+          "1": "0x84f6bC7A314970D006009eed9b89e96e9628BdA3",
+          "10": "0x4dA880b516E4E1B264DFABCc45e3acfC85A952B2",
+          "56": "0x107BFA1811e81f5bC75bB0c12cD9580E04F643ce",
+          "130": "0xc2D9A8f9eF78719a088E65C7bdCDD5816A786529",
+          "137": "0xeCd42AE709070F71EB84685b4C04e519d36613F9",
+          "480": "0xc2D9A8f9eF78719a088E65C7bdCDD5816A786529",
+          "999": "0x8905c8403B22b827749a349269ace41B78C78f2B",
+          "4663": "0x65391075722aAC790B55e62B7524AB04218f3fE8",
+          "5042": "0xF26194c7dB0906658e55bC2eE158c30ACeA7Dd4f",
+          "8453": "0xc2D9A8f9eF78719a088E65C7bdCDD5816A786529",
+          "42161": "0xC2cb233C9797d591EF13A710499f6867c398b0D5",
+          "43114": "0x42830A6848447E8dAD41044ebfE58e1b26Fa5f7a",
+          "59144": "0xEA1d55F2bBEB38B162b8aBC94D5136519a0a67Ae"
         }
       },
       "availableChains": {
@@ -8732,6 +8758,36 @@
         "aave-v4"
       ]
     },
+    "HyperCoreLendSupplyHook": {
+      "name": "HyperCore Lend Supply",
+      "description": "Supplies a HyperCore spot balance to the token's lending reserve",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "lend",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
     "AaveV3SupplyHook": {
       "name": "Aave V3 Supply",
       "description": "Supplies assets to an Aave V3 pool",
@@ -10699,20 +10755,72 @@
       ],
       "legSizing": [],
       "addresses": {
-        "staging": {
-          "999": "0x2b746a88c0e0D9097a974b7bBc691B1d9Cd26998"
-        },
-        "prod": {
-          "999": "0x7a6343A2f06B083ba0e2B40623EDa8FE6E5060B9"
-        }
+        "staging": {},
+        "prod": {}
       },
       "availableChains": {
-        "staging": [
-          "999"
-        ],
-        "prod": [
-          "999"
-        ]
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetPortfolioMarginAccountHook": {
+      "name": "HyperCore Set Portfolio Margin Account",
+      "description": "Enables Portfolio Margin for the executing account on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetStandardAccountHook": {
+      "name": "HyperCore Set Standard Account",
+      "description": "Disables account abstraction, returning the executing account to standard margining on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
       },
       "amountMeta": [],
       "sized": false,

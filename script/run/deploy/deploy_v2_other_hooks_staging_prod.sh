@@ -280,8 +280,14 @@ HYPERCORE_HOOKS=(
     "HyperCoreSendAssetHook"
     "HyperCoreApproveBuilderFeeHook"
     "ApproveAndHyperCoreDepositHook"
+    "HyperCoreGasTopUpHook"
     "HyperCorePerpPositionOracle"
     "HyperCoreSetUnifiedAccountHook"
+    "HyperCoreSetPortfolioMarginAccountHook"
+    "HyperCoreSetStandardAccountHook"
+    "HyperCoreLendSupplyHook"
+    "HyperCoreLendWithdrawHook"
+    "HyperCoreSpotOracle"
 )
 
 missing_hypercore=0
