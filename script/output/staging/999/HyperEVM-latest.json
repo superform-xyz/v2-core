@@ -67,6 +67,7 @@
   "HyperCoreGasTopUpHook": "0xc06f8F1622f500d54Da86B4baE19270Ecd0939c1",
   "HyperCorePerpPositionOracle": "0x1423f256b28980F5cE1f5D12Fd923f33aC2D6633",
   "HyperCoreSendAssetHook": "0x614dbD83E62F4eC7DEA965125f11AeA306ACdDAC",
+  "HyperCoreSetUnifiedAccountHook": "0x2b746a88c0e0D9097a974b7bBc691B1d9Cd26998",
   "HyperCoreUsdClassTransferHook": "0x20A19737c9D2ee8a2F5AC5221A02eA557e5b3491",
   "MarkRootAsUsedHook": "0x48C350aF3884326B6df05C4a9F9c9bCC5A185013",
   "MerklClaimRewardHook": "0x85682FfFB1ABaa5Def244373617EbB17a7829268",
