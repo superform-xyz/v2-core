@@ -574,7 +574,27 @@
     "pipeMode": "transform"
   },
   {
+    "hookKey": "HYPERCORE_LEND_SUPPLY_HOOK_KEY",
+    "mode": "sizeless",
+    "pipeMode": "transform"
+  },
+  {
+    "hookKey": "HYPERCORE_LEND_WITHDRAW_HOOK_KEY",
+    "mode": "sizeless",
+    "pipeMode": "transform"
+  },
+  {
     "hookKey": "HYPERCORE_SEND_ASSET_HOOK_KEY",
+    "mode": "sizeless",
+    "pipeMode": "transform"
+  },
+  {
+    "hookKey": "HYPERCORE_SET_PORTFOLIO_MARGIN_ACCOUNT_HOOK_KEY",
+    "mode": "sizeless",
+    "pipeMode": "passthrough"
+  },
+  {
+    "hookKey": "HYPERCORE_SET_STANDARD_ACCOUNT_HOOK_KEY",
     "mode": "sizeless",
     "pipeMode": "passthrough"
   },
@@ -586,7 +606,7 @@
   {
     "hookKey": "HYPERCORE_USD_CLASS_TRANSFER_HOOK_KEY",
     "mode": "sizeless",
-    "pipeMode": "passthrough"
+    "pipeMode": "transform"
   },
   {
     "hookKey": "MARK_ROOT_AS_USED_HOOK_KEY",
