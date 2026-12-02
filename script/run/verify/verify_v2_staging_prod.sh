@@ -748,6 +748,10 @@ generate_constructor_args() {
         "ApproveAndHyperCoreDepositUsdcPerpHook")
             echo "$(cast abi-encode "constructor(address,address,uint32)" "0xb88339CB7199b77E23DB6E890353E22632Ba630f" "0x6B9E773128f453f5c2C60935Ee2DE2CBc5390A24" "0")"
             ;;
+        # USDC-spot deposit instance: same token and gateway, destinationDex = type(uint32).max (spot).
+        "ApproveAndHyperCoreDepositUsdcSpotHook")
+            echo "$(cast abi-encode "constructor(address,address,uint32)" "0xb88339CB7199b77E23DB6E890353E22632Ba630f" "0x6B9E773128f453f5c2C60935Ee2DE2CBc5390A24" "4294967295")"
+            ;;
         # All other contracts (no constructor args): includes HyperCoreGasTopUpHook and the two HyperCore oracles.
         *)
             echo "$(cast abi-encode "constructor()")"
@@ -973,7 +977,7 @@ get_contract_source() {
         # ApproveAndHyperCoreDepositHook; `get_artifact_contract_name` maps the key onto the contract.
         "HyperCoreAddApiWalletHook"|"HyperCoreUsdClassTransferHook"|"HyperCoreSendAssetHook"|"HyperCoreApproveBuilderFeeHook"|"HyperCoreGasTopUpHook"|"HyperCoreSetUnifiedAccountHook"|"HyperCoreSetPortfolioMarginAccountHook"|"HyperCoreSetStandardAccountHook"|"HyperCoreLendSupplyHook"|"HyperCoreLendWithdrawHook")
             echo "src/hooks/hypercore/$contract_name.sol" ;;
-        "ApproveAndHyperCoreDepositUsdcPerpHook") echo "src/hooks/hypercore/ApproveAndHyperCoreDepositHook.sol" ;;
+        "ApproveAndHyperCoreDepositUsdcPerpHook"|"ApproveAndHyperCoreDepositUsdcSpotHook") echo "src/hooks/hypercore/ApproveAndHyperCoreDepositHook.sol" ;;
         "GyldBondRegistry") echo "src/accounting/oracles/GyldBondRegistry.sol" ;;
         "GyldBondYieldSourceOracle") echo "src/accounting/oracles/GyldBondYieldSourceOracle.sol" ;;
         "GyldTradePolicy") echo "src/accounting/oracles/GyldTradePolicy.sol" ;;
@@ -996,7 +1000,7 @@ get_artifact_contract_name() {
     case $contract_name in
         "ApproveAndTradeGyldBondCashInHook"|"ApproveAndTradeGyldBondBondInHook")
             echo "ApproveAndTradeGyldBondHook" ;;
-        "ApproveAndHyperCoreDepositUsdcPerpHook") echo "ApproveAndHyperCoreDepositHook" ;;
+        "ApproveAndHyperCoreDepositUsdcPerpHook"|"ApproveAndHyperCoreDepositUsdcSpotHook") echo "ApproveAndHyperCoreDepositHook" ;;
         *) echo "$contract_name" ;;
     esac
 }

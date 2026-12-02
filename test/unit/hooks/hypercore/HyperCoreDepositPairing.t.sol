@@ -11,9 +11,9 @@ contract PairingHarness is DeployV2OtherHooks {
     }
 
     /// @dev Exposes the real deploy-path wiring, configuration included.
-    function depositArgsForChain(uint64 chainId) external returns (bytes memory) {
+    function depositArgsForChain(uint64 chainId, uint32 dex) external returns (bytes memory) {
         _setOtherHooksConfiguration();
-        return _hyperCoreDepositArgsForChain(chainId);
+        return _hyperCoreDepositArgsForChain(chainId, dex);
     }
 }
 
@@ -83,7 +83,7 @@ contract HyperCoreDepositPairingTest is Test {
     ///      call site to SPOT would silently move where user deposits land and reinstate the
     ///      usdClassTransfer leg — with every other test in this file still green.
     function test_DeployPathWiresUsdcToPerpDex() public {
-        bytes memory args = h.depositArgsForChain(HYPEREVM_CHAIN_ID);
+        bytes memory args = h.depositArgsForChain(HYPEREVM_CHAIN_ID, DEX_PERP);
         assertEq(args, abi.encode(USDC, USDC_GATEWAY, DEX_PERP), "deploy path must wire USDC to perp dex 0");
 
         (address token, address gateway, uint32 dex) = abi.decode(args, (address, address, uint32));
@@ -91,5 +91,18 @@ contract HyperCoreDepositPairingTest is Test {
         assertEq(gateway, USDC_GATEWAY, "gateway must be tokenInfo.evmContract");
         assertEq(dex, DEX_PERP, "perp dex 0: deposits credit perp margin directly");
         assertTrue(token != gateway, "token and gateway must never be the same address");
+    }
+
+    /// @dev The second instance: same USDC and gateway, spot destination, so a funding chain can go
+    ///      deposit -> sendAsset with no usdClassTransfer in between.
+    function test_DeployPathWiresUsdcToSpot() public {
+        bytes memory args = h.depositArgsForChain(HYPEREVM_CHAIN_ID, DEX_SPOT);
+        assertEq(args, abi.encode(USDC, USDC_GATEWAY, DEX_SPOT), "deploy path must wire USDC to spot");
+    }
+
+    /// @dev The deploy path only knows two destinations; anything else is refused by the guard.
+    function test_Revert_DeployPathRejectsOtherDex() public {
+        vm.expectRevert(bytes("HyperCore deposit: unsupported destinationDex"));
+        h.depositArgsForChain(HYPEREVM_CHAIN_ID, 1);
     }
 }

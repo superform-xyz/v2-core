@@ -149,6 +149,10 @@ abstract contract ConstantsOtherHooks {
     string internal constant HYPERCORE_LEND_WITHDRAW_HOOK_KEY = "HyperCoreLendWithdrawHook";
     string internal constant APPROVE_AND_HYPERCORE_DEPOSIT_USDC_PERP_HOOK_KEY =
         "ApproveAndHyperCoreDepositUsdcPerpHook";
+    /// @notice Same contract as the perp instance, destinationDex = spot: USDC lands in the spot balance, so a
+    ///         funding chain can go deposit -> sendAsset with no usdClassTransfer in between.
+    string internal constant APPROVE_AND_HYPERCORE_DEPOSIT_USDC_SPOT_HOOK_KEY =
+        "ApproveAndHyperCoreDepositUsdcSpotHook";
     /// @notice Read-only perp position oracle over the HyperCore read precompiles (0x800+).
     /// @dev Not a hook and not an IYieldSourceOracle (no SuperLedger registration), but it ships with the
     ///      HyperCore family because it shares the family's gate: the precompiles exist only where CoreWriter

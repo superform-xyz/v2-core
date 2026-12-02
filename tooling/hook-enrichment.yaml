@@ -515,6 +515,8 @@ instances:
   ApproveAndHyperCoreDepositHook:
     - key: ApproveAndHyperCoreDepositUsdcPerpHook
       tag: usdc-perp
+    - key: ApproveAndHyperCoreDepositUsdcSpotHook
+      tag: usdc-spot
   # Gyld: one instance per DIRECTION, because MAX_INPUT_AMOUNT is a single immutable in raw
   # input-token units and the two legs' tokens have different decimals. The deploy keys are what
   # gets registered, so the manifest must key on them or neither instance resolves an address.

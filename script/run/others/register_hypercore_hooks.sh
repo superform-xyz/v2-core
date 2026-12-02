@@ -38,6 +38,7 @@ HOOK_NAMES=(
     "HyperCoreSendAssetHook"
     "HyperCoreApproveBuilderFeeHook"
     "ApproveAndHyperCoreDepositUsdcPerpHook"
+    "ApproveAndHyperCoreDepositUsdcSpotHook"
     "HyperCoreGasTopUpHook"
     "HyperCoreSetUnifiedAccountHook"
     "HyperCoreSetPortfolioMarginAccountHook"
