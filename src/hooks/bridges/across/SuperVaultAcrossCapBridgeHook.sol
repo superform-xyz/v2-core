@@ -65,7 +65,8 @@ contract SuperVaultAcrossCapBridgeHook is ApproveAndAcrossSendFundsAndExecuteOnD
     uint256 private constant INPUT_AMOUNT_OFFSET = 144;
     uint256 private constant OUTPUT_AMOUNT_OFFSET = 176;
     uint256 private constant DST_CHAIN_ID_OFFSET = 208;
-    uint256 private constant EXCLUSIVE_RELAYER_OFFSET = 240;
+    // offset 240 (exclusiveRelayer) is intentionally not read here: the parent forwards it to the
+    // SpokePool but it is not leaf-pinned (runtime/bundler parameter, see parent `inspect`).
     uint256 private constant FILL_DEADLINE_OFFSET = 260;
     uint256 private constant USE_PREV_HOOK_AMOUNT_OFFSET = 268;
     uint256 private constant DESTINATION_MESSAGE_OFFSET = 269;
@@ -172,11 +173,12 @@ contract SuperVaultAcrossCapBridgeHook is ApproveAndAcrossSendFundsAndExecuteOnD
     }
 
     /// @inheritdoc ApproveAndAcrossSendFundsAndExecuteOnDstHook
-    /// @dev B1 leaf: pins the parent transport fields PLUS the cap dimensions — cap guard,
-    ///      canonical destination chain, economic destination vault, destination action type and
-    ///      the amount-source mode — so one approved leaf authorizes exactly one destination
-    ///      configuration. Mutating only the executor calldata (a different vault) changes the
-    ///      leaf and falls outside the approved root. The R4 hub-asset binding on the (already
+    /// @dev B1 leaf: pins the parent transport fields (recipient, inputToken, outputToken — NOT the
+    ///      exclusiveRelayer, see parent) PLUS the cap dimensions — cap guard, canonical destination
+    ///      chain, economic destination vault, destination action type and the amount-source mode —
+    ///      so one approved leaf authorizes exactly one destination configuration. Mutating only the executor calldata
+    /// (a different vault) changes the leaf and falls outside the approved root. The R4 hub-asset binding on the
+    /// (already
     ///      leaf-pinned) inputToken is runtime-only — see `_capLeafSuffix`.
     function inspect(bytes calldata data) external view override returns (bytes memory) {
         (uint64 chainId, address transportAdapter, bytes memory destinationMessage) = _decodeCapFields(data);
@@ -185,7 +187,6 @@ contract SuperVaultAcrossCapBridgeHook is ApproveAndAcrossSendFundsAndExecuteOnD
             transportAdapter, // recipient = destination adapter (transport)
             BytesLib.toAddress(data, INPUT_TOKEN_OFFSET), // inputToken
             BytesLib.toAddress(data, OUTPUT_TOKEN_OFFSET), // outputToken
-            BytesLib.toAddress(data, EXCLUSIVE_RELAYER_OFFSET), // exclusiveRelayer
             // cap guard, canonical chain id, destination vault, action type, amount-source mode
             _capLeafSuffix(chainId, destinationMessage, _decodeBool(data, USE_PREV_HOOK_AMOUNT_OFFSET))
         );

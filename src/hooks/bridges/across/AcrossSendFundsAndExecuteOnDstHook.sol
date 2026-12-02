@@ -226,12 +226,15 @@ contract AcrossSendFundsAndExecuteOnDstHook is BaseHook, ISuperHookContextAware,
     }
 
     /// @inheritdoc ISuperHookInspector
+    /// @dev exclusiveRelayer (offset 240) is deliberately NOT part of the leaf: it only restricts who may fill
+    ///      during the exclusivity window (enforced on-chain by the SpokePool) and the worst outcome is a
+    ///      fill-after-window or an Across refund. It is a runtime/bundler parameter like outputAmount,
+    ///      fillDeadlineOffset and exclusivityPeriod, which were never leaf-pinned either.
     function inspect(bytes calldata data) external pure override returns (bytes memory) {
         return abi.encodePacked(
             BytesLib.toAddress(data, 84), // recipient
             BytesLib.toAddress(data, 104), // inputToken
-            BytesLib.toAddress(data, 124), // outputToken
-            BytesLib.toAddress(data, 240) // exclusiveRelayer
+            BytesLib.toAddress(data, 124) // outputToken
         );
     }
 }

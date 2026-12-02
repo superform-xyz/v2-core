@@ -150,7 +150,27 @@ contract BridgeHooks is Helpers {
     function test_AcrossV3_Inspector() public view {
         bytes memory data = _encodeAcrossData(false);
         bytes memory argsEncoded = acrossV3hook.inspect(data);
-        assertGt(argsEncoded.length, 0);
+        // recipient | inputToken | outputToken (3 * 20 = 60 bytes); exclusiveRelayer is NOT leaf-pinned
+        assertEq(argsEncoded.length, 60);
+        assertEq(argsEncoded, abi.encodePacked(mockRecipient, mockInputToken, mockOutputToken));
+    }
+
+    /// @notice SUP-22033: two payloads that differ only in exclusiveRelayer (offset 240) must map to the
+    ///         same leaf, for both V1 hooks, so managers never have to enumerate Across relayers in a root.
+    function test_AcrossV3_Inspector_IgnoresExclusiveRelayer() public {
+        bytes memory withRelayer = _encodeAcrossData(false); // mockExclusiveRelayer is non-zero in setUp
+        mockExclusiveRelayer = address(0);
+        bytes memory withoutRelayer = _encodeAcrossData(false);
+        assertTrue(keccak256(withRelayer) != keccak256(withoutRelayer), "encodings must differ at offset 240");
+
+        assertEq(acrossV3hook.inspect(withRelayer), acrossV3hook.inspect(withoutRelayer));
+        assertEq(approveAndAcrossV3hook.inspect(withRelayer), approveAndAcrossV3hook.inspect(withoutRelayer));
+
+        // Leaf shape used by v2-periphery (Bank / SuperVaultAggregator): keccak256(abi.encode(hook, inspect(data)))
+        assertEq(
+            keccak256(abi.encode(address(acrossV3hook), acrossV3hook.inspect(withRelayer))),
+            keccak256(abi.encode(address(acrossV3hook), acrossV3hook.inspect(withoutRelayer)))
+        );
     }
 
     function test_AcrossV3_Build_RevertIf_AmountNotValid() public {
@@ -869,11 +889,12 @@ contract BridgeHooks is Helpers {
     function test_ApproveAndAcrossV3_Inspector() public view {
         bytes memory data = _encodeAcrossData(false);
         bytes memory argsEncoded = approveAndAcrossV3hook.inspect(data);
-        
+
         // Should return same result as original hook
         bytes memory originalResult = acrossV3hook.inspect(data);
         assertEq(argsEncoded, originalResult);
-        assertGt(argsEncoded.length, 0);
+        assertEq(argsEncoded.length, 60);
+        assertEq(argsEncoded, abi.encodePacked(mockRecipient, mockInputToken, mockOutputToken));
     }
 
     function test_ApproveAndAcrossV3_DecodeUsePrevHookAmount() public view {
