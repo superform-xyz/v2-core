@@ -504,11 +504,52 @@ contract SuperVaultAcrossCapBridgeHookTest is Test {
         );
     }
 
-    /// @notice The leaf pins parent transport fields plus (capGuard, chainId, vault, actionType,
-    ///         amount mode): 4*20 + 20 + 8 + 20 + 1 + 1 = 130 bytes.
+    /// @notice The leaf pins parent transport fields (recipient, inputToken, outputToken — not the
+    ///         exclusiveRelayer) plus (capGuard, chainId, vault, actionType, amount mode):
+    ///         3*20 + 20 + 8 + 20 + 1 + 1 = 110 bytes.
     function test_Inspect_LeafLayout() public view {
         bytes memory payload = hook.inspect(_encode(DST_CHAIN_ID, INPUT_AMOUNT, false, _depositMessage()));
-        assertEq(payload.length, 130, "unexpected leaf payload length");
+        assertEq(payload.length, 110, "unexpected leaf payload length");
+
+        // transport prefix is exactly recipient | inputToken | outputToken
+        bytes memory expectedPrefix = abi.encodePacked(adapter, inputToken, outputToken);
+        for (uint256 i; i < 60; ++i) {
+            assertEq(payload[i], expectedPrefix[i], "transport prefix mismatch");
+        }
+    }
+
+    /// @notice SUP-22033: two payloads that differ only in exclusiveRelayer (offset 240) must map to
+    ///         the same leaf, so vault managers never have to enumerate Across relayers in a root.
+    function test_Inspect_IgnoresExclusiveRelayer() public {
+        bytes memory withoutRelayer = _encode(DST_CHAIN_ID, INPUT_AMOUNT, false, _depositMessage());
+        bytes memory withRelayer = _encodeWithRelayer(makeAddr("exclusiveRelayer"), 0, _depositMessage());
+        assertTrue(keccak256(withRelayer) != keccak256(withoutRelayer), "encodings must differ at offset 240");
+
+        assertEq(hook.inspect(withRelayer), hook.inspect(withoutRelayer));
+        assertEq(
+            keccak256(abi.encode(address(hook), hook.inspect(withRelayer))),
+            keccak256(abi.encode(address(hook), hook.inspect(withoutRelayer)))
+        );
+    }
+
+    /// @notice Dropping the relayer from the leaf does not change what is sent on-chain: the encoded
+    ///         exclusiveRelayer and exclusivityPeriod are still forwarded verbatim to depositV3Now.
+    function test_Build_ForwardsExclusiveRelayer() public {
+        address relayer = makeAddr("exclusiveRelayer");
+        bytes memory data = _encodeWithRelayer(relayer, 60, _depositMessage());
+
+        Execution[] memory execs = hook.build(address(0), account, data);
+        bytes memory cd = execs[BRIDGE_EXECUTION_INDEX].callData;
+        assertEq(bytes4(cd), IAcrossSpokePoolV3.depositV3Now.selector, "not a depositV3Now call");
+        bytes memory args = new bytes(cd.length - 4);
+        for (uint256 i; i < args.length; ++i) {
+            args[i] = cd[i + 4];
+        }
+        (,,,,,,, address bridgedRelayer,, uint32 bridgedExclusivity,) = abi.decode(
+            args, (address, address, address, address, uint256, uint256, uint256, address, uint32, uint32, bytes)
+        );
+        assertEq(bridgedRelayer, relayer, "exclusiveRelayer not forwarded");
+        assertEq(bridgedExclusivity, 60, "exclusivityPeriod not forwarded");
     }
 
     /// @notice The amount-source mode is pinned: same data except usePrevHookAmount differs ->
@@ -714,6 +755,25 @@ contract SuperVaultAcrossCapBridgeHookTest is Test {
         vm.expectRevert(SuperVaultCapBridgeCommon.DESTINATION_ASSET_NOT_PINNED.selector);
         hook.preExecute(address(0), account, data);
         assertEq(registry.bridgedOut(account), 0, "no reservation under a mismatched destination asset");
+    }
+
+    /// @dev Same layout as _encode (static amount, canonical chain) with a caller-chosen
+    ///      exclusiveRelayer (offset 240) and exclusivityPeriod (offset 264).
+    function _encodeWithRelayer(
+        address exclusiveRelayer,
+        uint32 exclusivityPeriod,
+        bytes memory destinationMessage
+    )
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes memory header = abi.encodePacked(
+            bytes(new bytes(52)), uint256(0), adapter, inputToken, outputToken, INPUT_AMOUNT, OUTPUT_AMOUNT
+        );
+        return abi.encodePacked(
+            header, uint256(DST_CHAIN_ID), exclusiveRelayer, uint32(3600), exclusivityPeriod, false, destinationMessage
+        );
     }
 
     /// @dev Same layout as _encode (static amount, canonical chain) with a caller-chosen

@@ -302,8 +302,36 @@ contract AcrossHooksV2 is Helpers {
         bytes memory data = _encodeAcrossV2Data(false, false);
         bytes memory argsEncoded = acrossHookV2.inspect(data);
 
-        // Should return recipient + inputToken + outputToken + exclusiveRelayer (4 * 20 = 80 bytes)
-        assertEq(argsEncoded.length, 80);
+        // Should return recipient + inputToken + outputToken (3 * 20 = 60 bytes); exclusiveRelayer is NOT leaf-pinned
+        assertEq(argsEncoded.length, 60);
+        assertEq(argsEncoded, abi.encodePacked(mockRecipient, mockInputToken, mockOutputToken));
+    }
+
+    /// @notice SUP-22033: payloads differing only in exclusiveRelayer (offset 240) produce the same leaf.
+    function test_AcrossSendV2_Inspector_IgnoresExclusiveRelayer() public {
+        bytes memory withoutRelayer = _encodeAcrossV2Data(false, false); // address(0) in setUp
+        mockExclusiveRelayer = makeAddr("exclusiveRelayer");
+        bytes memory withRelayer = _encodeAcrossV2Data(false, false);
+        assertTrue(keccak256(withRelayer) != keccak256(withoutRelayer), "encodings must differ at offset 240");
+
+        assertEq(acrossHookV2.inspect(withRelayer), acrossHookV2.inspect(withoutRelayer));
+        assertEq(
+            keccak256(abi.encode(address(acrossHookV2), acrossHookV2.inspect(withRelayer))),
+            keccak256(abi.encode(address(acrossHookV2), acrossHookV2.inspect(withoutRelayer)))
+        );
+    }
+
+    /// @notice Dropping the relayer from the leaf must not change what is sent on-chain: the encoded
+    ///         exclusiveRelayer and exclusivityPeriod are still forwarded verbatim to depositV3Now.
+    function test_AcrossSendV2_Build_ForwardsExclusiveRelayer() public {
+        mockExclusiveRelayer = makeAddr("exclusiveRelayer");
+        mockExclusivityPeriod = 60;
+        bytes memory data = _encodeAcrossV2Data(false, true);
+
+        Execution[] memory executions = acrossHookV2.build(address(0), mockAccount, data);
+        (address relayer, uint32 exclusivityPeriod) = _decodeRelayerArgs(executions[1].callData);
+        assertEq(relayer, mockExclusiveRelayer);
+        assertEq(exclusivityPeriod, mockExclusivityPeriod);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -408,7 +436,34 @@ contract AcrossHooksV2 is Helpers {
     function test_ApproveAndAcrossSendV2_Inspector() public view {
         bytes memory data = _encodeAcrossV2Data(false, false);
         bytes memory argsEncoded = approveAndAcrossHookV2.inspect(data);
-        assertEq(argsEncoded.length, 80);
+        assertEq(argsEncoded.length, 60);
+        assertEq(argsEncoded, abi.encodePacked(mockRecipient, mockInputToken, mockOutputToken));
+    }
+
+    /// @notice SUP-22033: payloads differing only in exclusiveRelayer (offset 240) produce the same leaf.
+    function test_ApproveAndAcrossSendV2_Inspector_IgnoresExclusiveRelayer() public {
+        bytes memory withoutRelayer = _encodeAcrossV2Data(false, false); // address(0) in setUp
+        mockExclusiveRelayer = makeAddr("exclusiveRelayer");
+        bytes memory withRelayer = _encodeAcrossV2Data(false, false);
+        assertTrue(keccak256(withRelayer) != keccak256(withoutRelayer), "encodings must differ at offset 240");
+
+        assertEq(approveAndAcrossHookV2.inspect(withRelayer), approveAndAcrossHookV2.inspect(withoutRelayer));
+        assertEq(
+            keccak256(abi.encode(address(approveAndAcrossHookV2), approveAndAcrossHookV2.inspect(withRelayer))),
+            keccak256(abi.encode(address(approveAndAcrossHookV2), approveAndAcrossHookV2.inspect(withoutRelayer)))
+        );
+    }
+
+    /// @notice The encoded exclusiveRelayer and exclusivityPeriod are still forwarded verbatim to depositV3Now.
+    function test_ApproveAndAcrossSendV2_Build_ForwardsExclusiveRelayer() public {
+        mockExclusiveRelayer = makeAddr("exclusiveRelayer");
+        mockExclusivityPeriod = 60;
+        bytes memory data = _encodeAcrossV2Data(false, true);
+
+        Execution[] memory executions = approveAndAcrossHookV2.build(address(0), mockAccount, data);
+        (address relayer, uint32 exclusivityPeriod) = _decodeRelayerArgs(executions[3].callData);
+        assertEq(relayer, mockExclusiveRelayer);
+        assertEq(exclusivityPeriod, mockExclusivityPeriod);
     }
 
     function test_ApproveAndAcrossSendV2_DecodeUsePrevHookAmount() public view {
@@ -502,6 +557,22 @@ contract AcrossHooksV2 is Helpers {
 
     /// @dev Encodes hook data for V2 hooks
     ///      V2 destinationMessage input = abi.encode(initData) — 1-field only
+    /// @dev Decodes the exclusiveRelayer (arg 7) and exclusivityPeriod (arg 9) of a depositV3Now call.
+    function _decodeRelayerArgs(bytes memory callData)
+        internal
+        pure
+        returns (address relayer, uint32 exclusivityPeriod)
+    {
+        assertEq(bytes4(callData), IAcrossSpokePoolV3.depositV3Now.selector, "not a depositV3Now call");
+        bytes memory args = new bytes(callData.length - 4);
+        for (uint256 i; i < args.length; ++i) {
+            args[i] = callData[i + 4];
+        }
+        (,,,,,,, relayer,, exclusivityPeriod,) = abi.decode(
+            args, (address, address, address, address, uint256, uint256, uint256, address, uint32, uint32, bytes)
+        );
+    }
+
     function _encodeAcrossV2Data(
         bool usePrevHookAmount,
         bool includeDestinationMessage
