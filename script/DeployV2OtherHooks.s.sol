@@ -105,6 +105,7 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         address hyperCoreLendSupplyHook;
         address hyperCoreLendWithdrawHook;
         address hyperCoreSpotOracle;
+        address approveAndHyperCoreDepositUsdcSpotHook;
     }
 
     struct GyldHookAddresses {
@@ -1748,14 +1749,15 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
     function _deployHyperCoreHooks(uint64 chainId, uint256 env) internal returns (HyperCoreHookAddresses memory) {
         HyperCoreHookAddresses memory hookAddresses;
 
-        uint256 len = 13;
+        uint256 len = 14;
         HookDeployment[] memory hooks = new HookDeployment[](len);
         address[] memory addresses = new address[](len);
 
         bytes memory coreWriterArg = abi.encode(otherHooksConfiguration.coreWriters[chainId]);
         bytes memory builderFeeArgs =
             abi.encode(otherHooksConfiguration.coreWriters[chainId], HYPERCORE_MAX_BUILDER_FEE_RATE_PERPS);
-        bytes memory depositArgs = _hyperCoreDepositArgsForChain(chainId);
+        bytes memory depositArgs = _hyperCoreDepositArgsForChain(chainId, HYPERCORE_DESTINATION_DEX_PERP);
+        bytes memory depositSpotArgs = _hyperCoreDepositArgsForChain(chainId, HYPERCORE_DESTINATION_DEX_SPOT);
 
         hooks[0] = HookDeployment(
             HYPERCORE_ADD_API_WALLET_HOOK_KEY,
@@ -1824,6 +1826,12 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         );
         // Read-only spot oracle: no constructor args (precompile addresses are protocol constants).
         hooks[12] = HookDeployment(HYPERCORE_SPOT_ORACLE_KEY, "", __getOtherHooksBytecode("HyperCoreSpotOracle", env));
+        // Second instance of the deposit contract, same token and gateway, spot destination.
+        hooks[13] = HookDeployment(
+            APPROVE_AND_HYPERCORE_DEPOSIT_USDC_SPOT_HOOK_KEY,
+            "",
+            abi.encodePacked(__getOtherHooksBytecode("ApproveAndHyperCoreDepositHook", env), depositSpotArgs)
+        );
 
         for (uint256 i = 0; i < len; ++i) {
             HookDeployment memory hook = hooks[i];
@@ -1844,6 +1852,7 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         hookAddresses.hyperCoreLendSupplyHook = addresses[10];
         hookAddresses.hyperCoreLendWithdrawHook = addresses[11];
         hookAddresses.hyperCoreSpotOracle = addresses[12];
+        hookAddresses.approveAndHyperCoreDepositUsdcSpotHook = addresses[13];
 
         require(hookAddresses.hyperCoreAddApiWalletHook != address(0), "HyperCoreAddApiWalletHook not assigned");
         require(hookAddresses.hyperCoreUsdClassTransferHook != address(0), "HyperCoreUsdClassTransferHook not assigned");
@@ -1870,6 +1879,10 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         require(hookAddresses.hyperCoreLendSupplyHook != address(0), "HyperCoreLendSupplyHook not assigned");
         require(hookAddresses.hyperCoreLendWithdrawHook != address(0), "HyperCoreLendWithdrawHook not assigned");
         require(hookAddresses.hyperCoreSpotOracle != address(0), "HyperCoreSpotOracle not assigned");
+        require(
+            hookAddresses.approveAndHyperCoreDepositUsdcSpotHook != address(0),
+            "ApproveAndHyperCoreDepositUsdcSpotHook not assigned"
+        );
 
         console2.log("All HyperCore hooks deployed and validated successfully.");
 
@@ -2081,11 +2094,9 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
     ///      so deposits land straight in perp margin. Separate from the guard below so a test can
     ///      assert the wiring itself, not a copy of it — flipping this to SPOT would otherwise
     ///      silently move where user deposits land and reinstate the usdClassTransfer leg.
-    function _hyperCoreDepositArgsForChain(uint64 chainId) internal view returns (bytes memory) {
+    function _hyperCoreDepositArgsForChain(uint64 chainId, uint32 dex) internal view returns (bytes memory) {
         return _hyperCoreDepositArgs(
-            otherHooksConfiguration.hyperCoreUsdcs[chainId],
-            otherHooksConfiguration.hyperCoreUsdcGateways[chainId],
-            HYPERCORE_DESTINATION_DEX_PERP
+            otherHooksConfiguration.hyperCoreUsdcs[chainId], otherHooksConfiguration.hyperCoreUsdcGateways[chainId], dex
         );
     }
 

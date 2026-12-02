@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-01T13:45:18Z",
+  "generatedAt": "2026-12-02T16:44:14Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -1925,11 +1925,15 @@
       "legSizing": [],
       "addresses": {
         "staging": {},
-        "prod": {}
+        "prod": {
+          "999": "0x6d9B48eFc3B6CD6781818c5164F94af6a1E614Ae"
+        }
       },
       "availableChains": {
         "staging": [],
-        "prod": []
+        "prod": [
+          "999"
+        ]
       },
       "amountMeta": [],
       "sized": false,
@@ -7870,6 +7874,50 @@
       "asyncLifecycle": null,
       "compatibleProtocols": []
     },
+    "ApproveAndHyperCoreDepositUsdcSpotHook": {
+      "name": "Approve and HyperCore Deposit",
+      "description": "Deposits an ERC-20 into a HyperCore balance",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "bridge",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [
+        "sized"
+      ],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0xb23e2275ffB6C73705a86705583399e646C93f7b"
+        }
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": [
+          "999"
+        ]
+      },
+      "contract": "ApproveAndHyperCoreDepositHook",
+      "tag": "usdc-spot",
+      "amountMeta": [
+        {
+          "direction": "IN",
+          "denomination": "TOKEN"
+        }
+      ],
+      "sized": true,
+      "erc165": [
+        "ISuperHookInflowOutflow",
+        "ISuperHookOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
     "DeBridgeCancelOrderHook": {
       "name": "deBridge Cancel Order",
       "description": "Cancels a pending deBridge cross-chain order",
@@ -8772,11 +8820,15 @@
       "legSizing": [],
       "addresses": {
         "staging": {},
-        "prod": {}
+        "prod": {
+          "999": "0x41DCFF8D5747A64Db36A0322C7793dee42A6Eb3C"
+        }
       },
       "availableChains": {
         "staging": [],
-        "prod": []
+        "prod": [
+          "999"
+        ]
       },
       "amountMeta": [],
       "sized": false,
@@ -10794,11 +10846,15 @@
       "legSizing": [],
       "addresses": {
         "staging": {},
-        "prod": {}
+        "prod": {
+          "999": "0x0aFD7f984de1F7A9D12f59aD73B5f062295Bc985"
+        }
       },
       "availableChains": {
         "staging": [],
-        "prod": []
+        "prod": [
+          "999"
+        ]
       },
       "amountMeta": [],
       "sized": false,
@@ -10824,11 +10880,15 @@
       "legSizing": [],
       "addresses": {
         "staging": {},
-        "prod": {}
+        "prod": {
+          "999": "0x052BD9373ca40915576e094E6DB4b628862271EB"
+        }
       },
       "availableChains": {
         "staging": [],
-        "prod": []
+        "prod": [
+          "999"
+        ]
       },
       "amountMeta": [],
       "sized": false,
