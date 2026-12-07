@@ -431,9 +431,12 @@ contract SuperVaultSupplyPinTest is Test {
         StrategyWithCodelessVault bad = new StrategyWithCodelessVault();
         bytes memory data = _data(0);
         ISuperHook(address(hooks[0])).setExecutionContext(address(bad));
+        // asserted with a raw call, not vm.expectRevert: at -vvvv foundry classifies a call to a codeless
+        // address as its own error rather than an empty revert, so the cheatcode mismatches under the ci profile
         vm.prank(address(bad));
-        vm.expectRevert(bytes("")); // totalSupply() on a codeless address: the extcodesize check reverts with no data
-        hooks[0].preExecute(address(0), address(bad), data);
+        (bool ok,) = address(hooks[0])
+            .call(abi.encodeWithSelector(ISuperHook.preExecute.selector, address(0), address(bad), data));
+        assertFalse(ok, "a codeless vault must fail the leg, not skip the pin");
     }
 
     /// @notice An account with a permissive fallback that returns short data reads as "not a strategy": the leg runs

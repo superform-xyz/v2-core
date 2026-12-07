@@ -9,9 +9,7 @@ import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
 // Superform imports
 import { ISuperExecutor } from "../../../src/interfaces/ISuperExecutor.sol";
 import { MinimalBaseIntegrationTest } from "../MinimalBaseIntegrationTest.t.sol";
-import {
-    SwapUniswapV3Router02Hook
-} from "../../../src/hooks/swappers/uniswap-v3/SwapUniswapV3Router02Hook.sol";
+import { SwapUniswapV3Router02Hook } from "../../../src/hooks/swappers/uniswap-v3/SwapUniswapV3Router02Hook.sol";
 import {
     ApproveAndSwapUniswapV3Router02Hook
 } from "../../../src/hooks/swappers/uniswap-v3/ApproveAndSwapUniswapV3Router02Hook.sol";
@@ -62,7 +60,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
     uint24 public constant FEE_LOWEST = 100; // 0.01%
     uint24 public constant FEE_LOW = 500; // 0.05%
     uint24 public constant FEE_MEDIUM = 3000; // 0.3%
-    uint24 public constant FEE_HIGH = 10000; // 1%
+    uint24 public constant FEE_HIGH = 10_000; // 1%
 
     /*//////////////////////////////////////////////////////////////
                                 SETUP
@@ -242,8 +240,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         uint256 daiBefore = IERC20(DAI).balanceOf(account);
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_WETH, DAI, FEE_MEDIUM, 0, sellAmount, 500e18, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_WETH, DAI, FEE_MEDIUM, 0, sellAmount, 500e18, false);
 
         _executeSingleHook(address(approveAndSwapHook), hookData);
 
@@ -259,8 +256,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         uint256 usdcBefore = IERC20(CHAIN_1_USDC).balanceOf(account);
 
-        bytes memory hookData =
-            _buildRouter02HookData(DAI, CHAIN_1_USDC, FEE_LOWEST, 0, sellAmount, 990e6, false);
+        bytes memory hookData = _buildRouter02HookData(DAI, CHAIN_1_USDC, FEE_LOWEST, 0, sellAmount, 990e6, false);
 
         _executeSingleHook(address(approveAndSwapHook), hookData);
 
@@ -295,8 +291,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         uint256 usdcBefore = IERC20(CHAIN_1_USDC).balanceOf(account);
 
-        bytes memory hookData =
-            _buildRouter02HookData(USDT, CHAIN_1_USDC, FEE_LOWEST, 0, sellAmount, 990e6, false);
+        bytes memory hookData = _buildRouter02HookData(USDT, CHAIN_1_USDC, FEE_LOWEST, 0, sellAmount, 990e6, false);
 
         _executeSingleHook(address(approveAndSwapHook), hookData);
 
@@ -363,8 +358,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         uint256 usdcBefore = IERC20(CHAIN_1_USDC).balanceOf(account);
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_WETH, CHAIN_1_USDC, FEE_LOW, 0, 0.1 ether, 100e6, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_WETH, CHAIN_1_USDC, FEE_LOW, 0, 0.1 ether, 100e6, false);
 
         _executeSingleHook(address(approveAndSwapHook), hookData);
 
@@ -378,8 +372,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         uint256 usdcBefore = IERC20(CHAIN_1_USDC).balanceOf(account);
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_WETH, CHAIN_1_USDC, FEE_HIGH, 0, 0.1 ether, 50e6, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_WETH, CHAIN_1_USDC, FEE_HIGH, 0, 0.1 ether, 50e6, false);
 
         _executeSingleHook(address(approveAndSwapHook), hookData);
 
@@ -563,11 +556,12 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         hooks[1] = address(secondSwapHook);
 
         bytes[] memory hookDatas = new bytes[](2);
-        hookDatas[0] =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0.2 ether, false);
-        // Second swap uses output of first swap
-        hookDatas[1] =
-            _buildRouter02HookData(CHAIN_1_WETH, DAI, FEE_MEDIUM, 0, 0.2 ether, 300e18, true);
+        hookDatas[0] = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0.2 ether, false);
+        // Second swap uses the output of the first. With usePrevHookAmount the hook scales amountOutMinimum by
+        // actualIn/declaredIn, so the declared ratio is a hard ETH price floor: 0.2 WETH -> 300 DAI encoded
+        // 1500 DAI/WETH and broke once ETH fell below it. Chaining is what is under test here, so the ratio is
+        // deliberately loose (100 DAI/WETH) rather than realistic. Zero is not an option, the hook rejects it.
+        hookDatas[1] = _buildRouter02HookData(CHAIN_1_WETH, DAI, FEE_MEDIUM, 0, 0.2 ether, 20e18, true);
 
         uint256 daiBefore = IERC20(DAI).balanceOf(account);
 
@@ -613,10 +607,8 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         address account = instanceOnEth.account;
         deal(CHAIN_1_USDC, account, 3000e6);
 
-        ApproveAndSwapUniswapV3Router02Hook hook2 =
-            new ApproveAndSwapUniswapV3Router02Hook(MAINNET_V3_SWAP_ROUTER_02);
-        ApproveAndSwapUniswapV3Router02Hook hook3 =
-            new ApproveAndSwapUniswapV3Router02Hook(MAINNET_V3_SWAP_ROUTER_02);
+        ApproveAndSwapUniswapV3Router02Hook hook2 = new ApproveAndSwapUniswapV3Router02Hook(MAINNET_V3_SWAP_ROUTER_02);
+        ApproveAndSwapUniswapV3Router02Hook hook3 = new ApproveAndSwapUniswapV3Router02Hook(MAINNET_V3_SWAP_ROUTER_02);
 
         address[] memory hooks = new address[](3);
         hooks[0] = address(approveAndSwapHook);
@@ -670,8 +662,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         address account = instanceOnEth.account;
         deal(CHAIN_1_USDC, account, 100e6); // only 100 USDC
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
 
         bool success = _tryExecuteSingleHook(address(approveAndSwapHook), hookData);
         assertFalse(success, "Should revert with insufficient balance");
@@ -683,8 +674,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         deal(CHAIN_1_USDC, account, 1000e6);
 
         // 200 bps is not a standard Uniswap V3 fee tier, pool likely doesn't exist
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, 200, 0, 1000e6, 0, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, 200, 0, 1000e6, 0, false);
 
         bool success = _tryExecuteSingleHook(address(approveAndSwapHook), hookData);
         assertFalse(success, "Non-existent pool should revert");
@@ -704,8 +694,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         address account = instanceOnEth.account;
         deal(CHAIN_1_USDC, account, 1000e6);
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_USDC, FEE_MEDIUM, 0, 1000e6, 900e6, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_USDC, FEE_MEDIUM, 0, 1000e6, 900e6, false);
 
         bool success = _tryExecuteSingleHook(address(approveAndSwapHook), hookData);
         assertFalse(success, "Same token swap should revert");
@@ -716,8 +705,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         address account = instanceOnEth.account;
         deal(CHAIN_1_USDC, account, 1000e6);
 
-        bytes memory hookData =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
+        bytes memory hookData = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
 
         bool success = _tryExecuteSingleHook(address(swapHook), hookData);
         assertFalse(success, "SwapHook without approval should revert");
@@ -788,8 +776,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
     /// @notice inspect returns tokenOut for different token pairs
     function test_Inspect_ReturnsCorrectTokenOut() external view {
-        bytes memory hookData1 =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
+        bytes memory hookData1 = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
         bytes memory hookData2 = _buildRouter02HookData(CHAIN_1_WETH, DAI, FEE_MEDIUM, 0, 1 ether, 0, false);
 
         bytes memory result1 = swapHook.inspect(hookData1);
@@ -807,10 +794,8 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
     /// @notice decodeUsePrevHookAmount returns correct bool
     function test_DecodeUsePrevHookAmount() external view {
-        bytes memory dataFalse =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
-        bytes memory dataTrue =
-            _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, true);
+        bytes memory dataFalse = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, false);
+        bytes memory dataTrue = _buildRouter02HookData(CHAIN_1_USDC, CHAIN_1_WETH, FEE_MEDIUM, 0, 1000e6, 0, true);
 
         assertFalse(swapHook.decodeUsePrevHookAmount(dataFalse));
         assertTrue(swapHook.decodeUsePrevHookAmount(dataTrue));
@@ -830,12 +815,15 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
 
         // Verify decodeAmount reads correctly
         assertEq(swapHook.decodeAmounts(hookData)[0], originalAmount, "SwapHook decodeAmount mismatch");
-        assertEq(approveAndSwapHook.decodeAmounts(hookData)[0], originalAmount, "ApproveAndSwapHook decodeAmount mismatch");
+        assertEq(
+            approveAndSwapHook.decodeAmounts(hookData)[0], originalAmount, "ApproveAndSwapHook decodeAmount mismatch"
+        );
 
         // Replace with new amount and verify roundtrip
         uint256 newAmount = 500e6;
         bytes memory replacedSwap = swapHook.replaceCalldataAmounts(hookData, _singleAmount(newAmount));
-        bytes memory replacedApproveAndSwap = approveAndSwapHook.replaceCalldataAmounts(hookData, _singleAmount(newAmount));
+        bytes memory replacedApproveAndSwap =
+            approveAndSwapHook.replaceCalldataAmounts(hookData, _singleAmount(newAmount));
 
         assertEq(swapHook.decodeAmounts(replacedSwap)[0], newAmount, "SwapHook replaced amount mismatch");
         assertEq(
@@ -894,8 +882,7 @@ contract UniswapV3Router02HookIntegrationTest is MinimalBaseIntegrationTest {
         bytes memory replacedSwapData = swapHook.replaceCalldataAmounts(swapHookData, _singleAmount(newAmount));
 
         // Also build approve data for newAmount
-        bytes memory approveData =
-            _buildApproveERC20HookData(CHAIN_1_WETH, MAINNET_V3_SWAP_ROUTER_02, newAmount, false);
+        bytes memory approveData = _buildApproveERC20HookData(CHAIN_1_WETH, MAINNET_V3_SWAP_ROUTER_02, newAmount, false);
 
         uint256 usdcBefore = IERC20(CHAIN_1_USDC).balanceOf(account);
 
