@@ -46,6 +46,7 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
     uint24 internal constant ACTION_ADD_API_WALLET = 9;
     uint24 internal constant ACTION_APPROVE_BUILDER_FEE = 12;
     uint24 internal constant ACTION_SEND_ASSET = 13;
+    uint24 internal constant ACTION_BORROW_LEND_OPERATION = 15;
     uint24 internal constant ACTION_SET_ABSTRACTION = 16;
 
     /*//////////////////////////////////////////////////////////////
@@ -92,8 +93,9 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
     /// @dev DEFAULT: side-effect only — auto-forward the previous hook's outAmount and outToken. A
     ///      CoreWriter action produces nothing EVM-observable, so there is no delta to measure, and a leaf
     ///      that genuinely changes nothing about the value in flight is right to stay transparent.
-    /// @dev A LEAF THAT MOVES VALUE MUST OVERRIDE THIS WITH `TRANSFORM`, and the two that do
-    ///      (`HyperCoreSendAssetHook`, `HyperCoreUsdClassTransferHook`) explain why at the override.
+    /// @dev A LEAF THAT MOVES VALUE MUST OVERRIDE THIS WITH `TRANSFORM`, and the four that do
+    ///      (`HyperCoreSendAssetHook`, `HyperCoreUsdClassTransferHook`, `HyperCoreLendSupplyHook`,
+    ///      `HyperCoreLendWithdrawHook`) explain why at the override.
     ///      `PASSTHROUGH` is a CLAIM — "the upstream amount still describes the value in flight" — and for
     ///      a hook that has just moved assets onto HyperCore that claim is false: the upstream figure
     ///      describes a balance the account no longer has. Forwarding it hands the next hook a stale number
@@ -114,7 +116,7 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
 
     /// @inheritdoc ISuperHookInflowOutflow
     /// @dev Authoritatively sizeless. These hooks carry no resizable amount.
-    ///      Not virtual (like _pipeMode): no leaf may re-expose a resizable amount.
+    ///      Not virtual: no leaf may re-expose a resizable amount.
     function decodeAmounts(bytes memory) external pure override returns (uint256[] memory amounts) {
         amounts = new uint256[](0);
     }

@@ -1445,7 +1445,13 @@
         "UniV3CLPYieldSourceOracle": "0x779bceBF0161Ed88Aba07C561248650301C97a77",
         "Withdraw7540VaultHook": "0xdd4d3e33a2231f4062E1c7df0991BaE09b069E4e",
         "WithdrawWithId7540VaultHook": "0xE03A772E17a8383103Ecd743D1167ACA48f50Bd2",
-        "YoYieldSourceOracle": "0x125d43f5F35c032a45aaD41EBE344d5c65D626D4"
+        "YoYieldSourceOracle": "0x125d43f5F35c032a45aaD41EBE344d5c65D626D4",
+        "ApproveAndHyperCoreDepositUsdcSpotHook": "0xb23e2275ffB6C73705a86705583399e646C93f7b",
+        "HyperCoreLendSupplyHook": "0x41DCFF8D5747A64Db36A0322C7793dee42A6Eb3C",
+        "HyperCoreLendWithdrawHook": "0x6d9B48eFc3B6CD6781818c5164F94af6a1E614Ae",
+        "HyperCoreSetPortfolioMarginAccountHook": "0x0aFD7f984de1F7A9D12f59aD73B5f062295Bc985",
+        "HyperCoreSetStandardAccountHook": "0x052BD9373ca40915576e094E6DB4b628862271EB",
+        "HyperCoreSpotOracle": "0xc09547A4a4d983a9aD1449CA17Fc9c540DF499B8"
       }
     },
     "Linea": {

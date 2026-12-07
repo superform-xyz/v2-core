@@ -143,13 +143,25 @@ abstract contract ConstantsOtherHooks {
     string internal constant HYPERCORE_APPROVE_BUILDER_FEE_HOOK_KEY = "HyperCoreApproveBuilderFeeHook";
     string internal constant HYPERCORE_GAS_TOP_UP_HOOK_KEY = "HyperCoreGasTopUpHook";
     string internal constant HYPERCORE_SET_UNIFIED_ACCOUNT_HOOK_KEY = "HyperCoreSetUnifiedAccountHook";
+    string internal constant HYPERCORE_SET_PORTFOLIO_MARGIN_ACCOUNT_HOOK_KEY = "HyperCoreSetPortfolioMarginAccountHook";
+    string internal constant HYPERCORE_SET_STANDARD_ACCOUNT_HOOK_KEY = "HyperCoreSetStandardAccountHook";
+    string internal constant HYPERCORE_LEND_SUPPLY_HOOK_KEY = "HyperCoreLendSupplyHook";
+    string internal constant HYPERCORE_LEND_WITHDRAW_HOOK_KEY = "HyperCoreLendWithdrawHook";
     string internal constant APPROVE_AND_HYPERCORE_DEPOSIT_USDC_PERP_HOOK_KEY =
         "ApproveAndHyperCoreDepositUsdcPerpHook";
+    /// @notice Same contract as the perp instance, destinationDex = spot: USDC lands in the spot balance, so a
+    ///         funding chain can go deposit -> sendAsset with no usdClassTransfer in between.
+    string internal constant APPROVE_AND_HYPERCORE_DEPOSIT_USDC_SPOT_HOOK_KEY =
+        "ApproveAndHyperCoreDepositUsdcSpotHook";
     /// @notice Read-only perp position oracle over the HyperCore read precompiles (0x800+).
     /// @dev Not a hook and not an IYieldSourceOracle (no SuperLedger registration), but it ships with the
     ///      HyperCore family because it shares the family's gate: the precompiles exist only where CoreWriter
     ///      does (999 / 998). No constructor args; the precompile addresses are protocol constants.
     string internal constant HYPERCORE_PERP_POSITION_ORACLE_KEY = "HyperCorePerpPositionOracle";
+    /// @notice Read-only spot balance / spot price / lending-state oracle over the HyperCore read precompiles.
+    /// @dev Same status as the perp oracle: not a hook, not an IYieldSourceOracle, never registered in
+    ///      SuperGovernor; ships with the family because it shares the precompile gate. No constructor args.
+    string internal constant HYPERCORE_SPOT_ORACLE_KEY = "HyperCoreSpotOracle";
 
     // ── Binance Web3 Trading API DEX router (SUP-21203)
     // ─────────────────────────────────

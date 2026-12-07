@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-07T03:03:24Z",
+  "generatedAt": "2026-12-07T13:35:09Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -1910,6 +1910,40 @@
       "compatibleProtocols": [
         "erc7540"
       ]
+    },
+    "HyperCoreLendWithdrawHook": {
+      "name": "HyperCore Lend Withdraw",
+      "description": "Withdraws a supplied balance from the HyperCore lending reserve back to spot",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "withdraw",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0x6d9B48eFc3B6CD6781818c5164F94af6a1E614Ae"
+        }
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": [
+          "999"
+        ]
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
     },
     "MorphoWithdrawHook": {
       "name": "Morpho Withdraw",
@@ -7844,6 +7878,50 @@
       "asyncLifecycle": null,
       "compatibleProtocols": []
     },
+    "ApproveAndHyperCoreDepositUsdcSpotHook": {
+      "name": "Approve and HyperCore Deposit",
+      "description": "Deposits an ERC-20 into a HyperCore balance",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "bridge",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [
+        "sized"
+      ],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0xb23e2275ffB6C73705a86705583399e646C93f7b"
+        }
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": [
+          "999"
+        ]
+      },
+      "contract": "ApproveAndHyperCoreDepositHook",
+      "tag": "usdc-spot",
+      "amountMeta": [
+        {
+          "direction": "IN",
+          "denomination": "TOKEN"
+        }
+      ],
+      "sized": true,
+      "erc165": [
+        "ISuperHookInflowOutflow",
+        "ISuperHookOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
     "DeBridgeCancelOrderHook": {
       "name": "deBridge Cancel Order",
       "description": "Cancels a pending deBridge cross-chain order",
@@ -8731,6 +8809,40 @@
       "compatibleProtocols": [
         "aave-v4"
       ]
+    },
+    "HyperCoreLendSupplyHook": {
+      "name": "HyperCore Lend Supply",
+      "description": "Supplies a HyperCore spot balance to the token's lending reserve",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "lend",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0x41DCFF8D5747A64Db36A0322C7793dee42A6Eb3C"
+        }
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": [
+          "999"
+        ]
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
     },
     "AaveV3SupplyHook": {
       "name": "Aave V3 Supply",
@@ -10710,6 +10822,74 @@
         "staging": [
           "999"
         ],
+        "prod": [
+          "999"
+        ]
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetPortfolioMarginAccountHook": {
+      "name": "HyperCore Set Portfolio Margin Account",
+      "description": "Enables Portfolio Margin for the executing account on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0x0aFD7f984de1F7A9D12f59aD73B5f062295Bc985"
+        }
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": [
+          "999"
+        ]
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": []
+    },
+    "HyperCoreSetStandardAccountHook": {
+      "name": "HyperCore Set Standard Account",
+      "description": "Disables account abstraction, returning the executing account to standard margining on HyperCore",
+      "hookType": "NONACCOUNTING",
+      "subtype": "HYPERCORE",
+      "actionTypes": [
+        {
+          "intent": "config",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {
+          "999": "0x052BD9373ca40915576e094E6DB4b628862271EB"
+        }
+      },
+      "availableChains": {
+        "staging": [],
         "prod": [
           "999"
         ]

@@ -41,6 +41,52 @@ contract HyperCoreReadLibHarness {
     function coreUserExists(address user) external view returns (bool) {
         return HyperCoreReadLib.coreUserExists(user);
     }
+
+    function spotBalance(address user, uint64 token) external view returns (HyperCoreReadLib.SpotBalance memory) {
+        return HyperCoreReadLib.spotBalance(user, token);
+    }
+
+    function spotPx(uint64 spotIndex) external view returns (uint64) {
+        return HyperCoreReadLib.spotPx(spotIndex);
+    }
+
+    function spotInfo(uint64 spotIndex) external view returns (HyperCoreReadLib.SpotInfo memory) {
+        return HyperCoreReadLib.spotInfo(spotIndex);
+    }
+
+    function borrowLendUserState(
+        address user,
+        uint64 token
+    )
+        external
+        view
+        returns (HyperCoreReadLib.BorrowLendUserState memory)
+    {
+        return HyperCoreReadLib.borrowLendUserState(user, token);
+    }
+
+    function borrowLendReserveState(uint64 token)
+        external
+        view
+        returns (HyperCoreReadLib.BorrowLendReserveState memory)
+    {
+        return HyperCoreReadLib.borrowLendReserveState(token);
+    }
+
+    function tryBorrowLendUserState(
+        address user,
+        uint64 token
+    )
+        external
+        view
+        returns (bool, HyperCoreReadLib.BorrowLendUserState memory)
+    {
+        return HyperCoreReadLib.tryBorrowLendUserState(user, token);
+    }
+
+    function tokenInfo(uint64 token) external view returns (HyperCoreReadLib.TokenInfo memory) {
+        return HyperCoreReadLib.tokenInfo(token);
+    }
 }
 
 /// @dev Stand-in for a failing precompile: consumes every unit of gas forwarded to it, like the live one does.
@@ -78,6 +124,12 @@ contract HyperCoreReadLibTest is Test {
     address internal constant ACCOUNT_MARGIN_SUMMARY = 0x000000000000000000000000000000000000080F;
     address internal constant CORE_USER_EXISTS = 0x0000000000000000000000000000000000000810;
     address internal constant POSITION2 = 0x0000000000000000000000000000000000000813;
+    address internal constant SPOT_BALANCE = 0x0000000000000000000000000000000000000801;
+    address internal constant SPOT_PX = 0x0000000000000000000000000000000000000808;
+    address internal constant SPOT_INFO = 0x000000000000000000000000000000000000080b;
+    address internal constant BORROW_LEND_USER_STATE = 0x0000000000000000000000000000000000000811;
+    address internal constant BORROW_LEND_RESERVE_STATE = 0x0000000000000000000000000000000000000812;
+    address internal constant TOKEN_INFO = 0x000000000000000000000000000000000000080C;
 
     /// @dev Live `perpAssetInfo(0)` return: 256 bytes, struct-wrapped (word0 = 0x20 offset), coin "BTC",
     ///      marginTableId 56, szDecimals 5, maxLeverage 40, onlyIsolated false.
@@ -115,8 +167,22 @@ contract HyperCoreReadLibTest is Test {
         lib = new HyperCoreReadLibHarness();
     }
 
-    function _precompiles() internal pure returns (address[7] memory) {
-        return [WITHDRAWABLE, MARK_PX, ORACLE_PX, PERP_ASSET_INFO, ACCOUNT_MARGIN_SUMMARY, CORE_USER_EXISTS, POSITION2];
+    function _precompiles() internal pure returns (address[13] memory) {
+        return [
+            WITHDRAWABLE,
+            MARK_PX,
+            ORACLE_PX,
+            PERP_ASSET_INFO,
+            ACCOUNT_MARGIN_SUMMARY,
+            CORE_USER_EXISTS,
+            POSITION2,
+            SPOT_BALANCE,
+            SPOT_PX,
+            SPOT_INFO,
+            BORROW_LEND_USER_STATE,
+            BORROW_LEND_RESERVE_STATE,
+            TOKEN_INFO
+        ];
     }
 
     /// @dev Invokes the reader bound to `precompile` with fixed arguments, through the harness.
@@ -127,6 +193,12 @@ contract HyperCoreReadLibTest is Test {
         else if (precompile == PERP_ASSET_INFO) lib.perpAssetInfo(0);
         else if (precompile == ACCOUNT_MARGIN_SUMMARY) lib.accountMarginSummary(0, user);
         else if (precompile == CORE_USER_EXISTS) lib.coreUserExists(user);
+        else if (precompile == SPOT_BALANCE) lib.spotBalance(user, 0);
+        else if (precompile == SPOT_PX) lib.spotPx(0);
+        else if (precompile == SPOT_INFO) lib.spotInfo(0);
+        else if (precompile == BORROW_LEND_USER_STATE) lib.borrowLendUserState(user, 0);
+        else if (precompile == BORROW_LEND_RESERVE_STATE) lib.borrowLendReserveState(0);
+        else if (precompile == TOKEN_INFO) lib.tokenInfo(0);
         else lib.position(user, 0);
     }
 
@@ -142,6 +214,103 @@ contract HyperCoreReadLibTest is Test {
         assertEq(HyperCoreReadLib.ACCOUNT_MARGIN_SUMMARY_PRECOMPILE, ACCOUNT_MARGIN_SUMMARY);
         assertEq(HyperCoreReadLib.CORE_USER_EXISTS_PRECOMPILE, CORE_USER_EXISTS);
         assertEq(HyperCoreReadLib.POSITION2_PRECOMPILE, POSITION2);
+        assertEq(HyperCoreReadLib.SPOT_BALANCE_PRECOMPILE, SPOT_BALANCE);
+        assertEq(HyperCoreReadLib.SPOT_PX_PRECOMPILE, SPOT_PX);
+        assertEq(HyperCoreReadLib.SPOT_INFO_PRECOMPILE, SPOT_INFO);
+        assertEq(HyperCoreReadLib.BORROW_LEND_USER_STATE_PRECOMPILE, BORROW_LEND_USER_STATE);
+        assertEq(HyperCoreReadLib.BORROW_LEND_RESERVE_STATE_PRECOMPILE, BORROW_LEND_RESERVE_STATE);
+        assertEq(HyperCoreReadLib.TOKEN_INFO_PRECOMPILE, TOKEN_INFO);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                     SPOT / LENDING READERS (SYNTHETIC)
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Wire shapes per Hyperliquid's L1Read.sol (static tuples, struct-wrapped `SpotInfo`), pinned here by length
+    ///      and decode round-trip; live captures for spotInfo/spotPx/reserve/userState live in
+    /// HyperCoreReadLibSpot.t.sol.
+    function test_Decode_SpotBalance_StaticTuple96() public {
+        bytes memory wire = abi.encode(uint64(123_456_789), uint64(1000), uint64(42));
+        assertEq(wire.length, 96, "spotBalance is three static words");
+        vm.mockCall(SPOT_BALANCE, abi.encode(user, uint64(150)), wire);
+        HyperCoreReadLib.SpotBalance memory b = lib.spotBalance(user, 150);
+        assertEq(b.total, 123_456_789);
+        assertEq(b.hold, 1000);
+        assertEq(b.entryNtl, 42);
+    }
+
+    function test_Decode_SpotInfo_StructWrapped() public {
+        uint64[2] memory tokens = [uint64(150), uint64(0)];
+        bytes memory wire = abi.encode(HyperCoreReadLib.SpotInfo("@107", tokens));
+        assertEq(uint256(bytes32(_slice(wire, 0, 32))), 0x20, "struct-wrapped: word0 is the tuple offset");
+        assertGe(wire.length, 160, "minimum length with an empty name is 160");
+        vm.mockCall(SPOT_INFO, abi.encode(uint64(107)), wire);
+        HyperCoreReadLib.SpotInfo memory info = lib.spotInfo(107);
+        assertEq(info.name, "@107");
+        assertEq(info.tokens[0], 150, "base");
+        assertEq(info.tokens[1], 0, "quote (USDC)");
+    }
+
+    function test_Decode_BorrowLendUserState_NestedStatic128() public {
+        bytes memory wire = abi.encode(
+            HyperCoreReadLib.BorrowLendUserState(
+                HyperCoreReadLib.BasisAndValue(10, 11), HyperCoreReadLib.BasisAndValue(20, 22)
+            )
+        );
+        assertEq(wire.length, 128, "nested static tuples encode inline: four words");
+        vm.mockCall(BORROW_LEND_USER_STATE, abi.encode(user, uint64(0)), wire);
+        HyperCoreReadLib.BorrowLendUserState memory st = lib.borrowLendUserState(user, 0);
+        assertEq(st.borrow.basis, 10);
+        assertEq(st.borrow.value, 11);
+        assertEq(st.supply.basis, 20);
+        assertEq(st.supply.value, 22);
+    }
+
+    function test_Decode_BorrowLendReserveState_Static256() public {
+        bytes memory wire =
+            abi.encode(HyperCoreReadLib.BorrowLendReserveState(500, 300, 1e8, 6000, 2_500_000, 6500, 9e8, 5e8));
+        assertEq(wire.length, 256, "eight static words");
+        vm.mockCall(BORROW_LEND_RESERVE_STATE, abi.encode(uint64(0)), wire);
+        HyperCoreReadLib.BorrowLendReserveState memory r = lib.borrowLendReserveState(0);
+        assertEq(r.borrowYearlyRateBps, 500);
+        assertEq(r.supplyYearlyRateBps, 300);
+        assertEq(r.balance, 1e8);
+        assertEq(r.utilizationBps, 6000);
+        assertEq(r.oraclePx, 2_500_000);
+        assertEq(r.ltvBps, 6500);
+        assertEq(r.totalSupplied, 9e8);
+        assertEq(r.totalBorrowed, 5e8);
+    }
+
+    /// @dev The new static readers are length-checked EXACTLY, like the perp ones.
+    function test_FailClosed_ShortReturndata_SpotAndLending_Named() public {
+        vm.mockCall(SPOT_BALANCE, abi.encode(user, uint64(0)), new bytes(95));
+        vm.expectRevert(abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_BAD_RETURN.selector, SPOT_BALANCE, 95));
+        lib.spotBalance(user, 0);
+
+        vm.mockCall(BORROW_LEND_USER_STATE, abi.encode(user, uint64(0)), new bytes(129));
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_BAD_RETURN.selector, BORROW_LEND_USER_STATE, 129)
+        );
+        lib.borrowLendUserState(user, 0);
+
+        vm.mockCall(BORROW_LEND_RESERVE_STATE, abi.encode(uint64(0)), new bytes(255));
+        vm.expectRevert(
+            abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_BAD_RETURN.selector, BORROW_LEND_RESERVE_STATE, 255)
+        );
+        lib.borrowLendReserveState(0);
+
+        // Dynamic: a lower bound, so 159 is rejected by name and anything >= 160 reaches abi.decode.
+        vm.mockCall(SPOT_INFO, abi.encode(uint64(0)), new bytes(159));
+        vm.expectRevert(abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_BAD_RETURN.selector, SPOT_INFO, 159));
+        lib.spotInfo(0);
+    }
+
+    function _slice(bytes memory b, uint256 start, uint256 len) internal pure returns (bytes memory out) {
+        out = new bytes(len);
+        for (uint256 i; i < len; ++i) {
+            out[i] = b[start + i];
+        }
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -286,7 +455,7 @@ contract HyperCoreReadLibTest is Test {
 
     /// @dev A reverting precompile (invalid input live) surfaces as PRECOMPILE_CALL_FAILED(thatPrecompile).
     function test_FailClosed_EveryReader_OnPrecompileRevert() public {
-        address[7] memory ps = _precompiles();
+        address[13] memory ps = _precompiles();
         for (uint256 i; i < ps.length; ++i) {
             vm.mockCallRevert(ps[i], bytes(""), bytes(""));
             vm.expectRevert(abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, ps[i]));
@@ -297,7 +466,7 @@ contract HyperCoreReadLibTest is Test {
     /// @dev No mocks: the fixed addresses are code-less, a staticcall "succeeds" with empty returndata, and
     ///      the library must still revert by name with length 0 — this is the wrong-chain signature.
     function test_FailClosed_EveryReader_OnEmptyReturndata() public {
-        address[7] memory ps = _precompiles();
+        address[13] memory ps = _precompiles();
         for (uint256 i; i < ps.length; ++i) {
             assertEq(ps[i].code.length, 0);
             vm.expectRevert(abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_BAD_RETURN.selector, ps[i], 0));

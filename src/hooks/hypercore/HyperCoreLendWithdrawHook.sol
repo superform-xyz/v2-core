@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.30;
+
+// External
+import { BytesLib } from "../../vendor/BytesLib.sol";
+import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
+
+// Superform
+import { BaseHook } from "../BaseHook.sol";
+import { BaseHyperCoreWriterHook } from "./BaseHyperCoreWriterHook.sol";
+import { ISuperHook, ISuperHookInspector } from "../../interfaces/ISuperHook.sol";
+
+/// @title HyperCoreLendWithdrawHook
+/// @author Superform Labs
+/// @notice Withdraws a supplied balance of the executing account from the HyperCore lending reserve back to spot
+/// @dev CoreWriter action 15, arguments (uint8 encodedOperation, uint64 token, uint64 wei), operation 1 = Withdraw.
+///      The operation is a constant here, not a data field. HyperCoreLendSupplyHook is the inverse.
+/// @dev `wei == 0` is allowed and means "withdraw all". Expected, but not yet verified on a Portfolio Margin
+///      account, to be the leg that frees auto-supplied USDC before HyperCoreSendAssetHook can move it.
+/// @dev `amountWei` is in HyperCore units (`weiDecimals` of the token: 8 for USDC and HYPE, most others differ),
+///      not EVM wei, so there is no usePrevHookAmount. CoreWriter never reverts; an amount above the balance or
+///      the reserve's liquidity is dropped silently, and a withdraw under high utilisation may be partial. Do not
+///      rely on the spot balance in the same user op.
+/// @dev data has the following structure (standard 52-byte strategy header + hook-specific):
+/// @notice         bytes32 placeholder0 = BytesLib.toBytes32(data, 0);
+/// @notice         address placeholder1 = BytesLib.toAddress(data, 32);
+/// @notice         uint64 token = BytesLib.toUint64(data, 52);
+/// @notice         uint64 amountWei = BytesLib.toUint64(data, 60);
+contract HyperCoreLendWithdrawHook is BaseHyperCoreWriterHook {
+    uint256 private constant TOKEN_POSITION = 52;
+    uint256 private constant AMOUNT_WEI_POSITION = 60;
+    uint256 private constant DATA_LENGTH = 68;
+
+    /// @notice encodedOperation 1 = Withdraw
+    uint8 private constant OPERATION = 1;
+
+    constructor(address coreWriter_) BaseHyperCoreWriterHook(coreWriter_) { }
+
+    /// @inheritdoc ISuperHook
+    function name() external pure override returns (string memory) {
+        return "HyperCore Lend Withdraw";
+    }
+
+    /// @inheritdoc ISuperHook
+    function description() external pure override returns (string memory) {
+        return "Withdraws a supplied balance from the HyperCore lending reserve back to spot";
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 VIEW METHODS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc BaseHook
+    function _buildHookExecutions(
+        address,
+        address,
+        bytes calldata data
+    )
+        internal
+        view
+        override
+        returns (Execution[] memory executions)
+    {
+        if (data.length != DATA_LENGTH) revert DATA_NOT_VALID();
+        uint64 token = BytesLib.toUint64(data, TOKEN_POSITION);
+        uint64 amountWei = BytesLib.toUint64(data, AMOUNT_WEI_POSITION);
+        // no zero check: 0 is "withdraw all" on HyperCore
+        executions = _coreWriterExecution(ACTION_BORROW_LEND_OPERATION, abi.encode(OPERATION, token, amountWei));
+    }
+
+    /// @inheritdoc ISuperHookInspector
+    /// @dev Writer plus the token index, so a root commits to one token rather than any index.
+    function inspect(bytes calldata data) external view override returns (bytes memory) {
+        return abi.encodePacked(CORE_WRITER, BytesLib.toUint64(data, TOKEN_POSITION));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 PIPE MODE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Moves value: the upstream outAmount no longer describes the account and CoreWriter reports nothing,
+    ///      so nothing is forwarded.
+    function _pipeMode() internal pure override returns (PipeMode) {
+        return PipeMode.TRANSFORM;
+    }
+}

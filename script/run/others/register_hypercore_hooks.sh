@@ -29,7 +29,8 @@ DEPLOYMENT_JSON="script/output/prod/latest.json"
 MODE="${1:-simulate}"
 ACCOUNT="${2:-v2-supervaults}"
 
-# Register only hooks. HyperCorePerpPositionOracle is a read-only oracle in the same deployment family.
+# Register only hooks. HyperCorePerpPositionOracle and HyperCoreSpotOracle are read-only oracles in the same
+# deployment family.
 # SuperGovernor.registerHook accepts any non-zero address, so the oracle must stay out of this list.
 HOOK_NAMES=(
     "HyperCoreAddApiWalletHook"
@@ -37,8 +38,13 @@ HOOK_NAMES=(
     "HyperCoreSendAssetHook"
     "HyperCoreApproveBuilderFeeHook"
     "ApproveAndHyperCoreDepositUsdcPerpHook"
+    "ApproveAndHyperCoreDepositUsdcSpotHook"
     "HyperCoreGasTopUpHook"
     "HyperCoreSetUnifiedAccountHook"
+    "HyperCoreSetPortfolioMarginAccountHook"
+    "HyperCoreSetStandardAccountHook"
+    "HyperCoreLendSupplyHook"
+    "HyperCoreLendWithdrawHook"
 )
 
 # ── Validate mode ──────────────────────────────────────────────────────────────

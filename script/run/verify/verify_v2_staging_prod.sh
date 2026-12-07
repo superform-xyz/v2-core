@@ -735,7 +735,24 @@ generate_constructor_args() {
             aave_v4_idle_registry_addr=$(get_contract_address "$chain_id" "AaveV4ReserveRegistryV2")
             echo "$(cast abi-encode "constructor(address)" "$aave_v4_idle_registry_addr")"
             ;;
-        # All other contracts (no constructor args)
+        # HyperCore CoreWriter leaves: one immutable, the CoreWriter system contract (ConstantsOtherHooks.CORE_WRITER).
+        # Mirrors `coreWriterArg` in DeployV2OtherHooks._deployHyperCoreHooks; ConfigOtherHooks wires only chain 999.
+        "HyperCoreAddApiWalletHook"|"HyperCoreUsdClassTransferHook"|"HyperCoreSendAssetHook"|"HyperCoreSetUnifiedAccountHook"|"HyperCoreSetPortfolioMarginAccountHook"|"HyperCoreSetStandardAccountHook"|"HyperCoreLendSupplyHook"|"HyperCoreLendWithdrawHook")
+            echo "$(cast abi-encode "constructor(address)" "0x3333333333333333333333333333333333333333")"
+            ;;
+        # Builder-fee leaf: (coreWriter, HYPERCORE_MAX_BUILDER_FEE_RATE_PERPS = 100 decibps).
+        "HyperCoreApproveBuilderFeeHook")
+            echo "$(cast abi-encode "constructor(address,uint64)" "0x3333333333333333333333333333333333333333" "100")"
+            ;;
+        # USDC-perp deposit instance: (HYPERCORE_USDC_HYPEREVM, HYPERCORE_USDC_GATEWAY_HYPEREVM, perp dex 0).
+        "ApproveAndHyperCoreDepositUsdcPerpHook")
+            echo "$(cast abi-encode "constructor(address,address,uint32)" "0xb88339CB7199b77E23DB6E890353E22632Ba630f" "0x6B9E773128f453f5c2C60935Ee2DE2CBc5390A24" "0")"
+            ;;
+        # USDC-spot deposit instance: same token and gateway, destinationDex = type(uint32).max (spot).
+        "ApproveAndHyperCoreDepositUsdcSpotHook")
+            echo "$(cast abi-encode "constructor(address,address,uint32)" "0xb88339CB7199b77E23DB6E890353E22632Ba630f" "0x6B9E773128f453f5c2C60935Ee2DE2CBc5390A24" "4294967295")"
+            ;;
+        # All other contracts (no constructor args): includes HyperCoreGasTopUpHook and the two HyperCore oracles.
         *)
             echo "$(cast abi-encode "constructor()")"
             ;;
@@ -955,6 +972,12 @@ get_contract_source() {
         "AaveV4ReserveRegistryV2") echo "src/accounting/oracles/AaveV4ReserveRegistryV2.sol" ;;
         "AaveV4ReserveOracle") echo "src/accounting/oracles/AaveV4ReserveOracle.sol" ;;
         "HyperCorePerpPositionOracle") echo "src/accounting/oracles/HyperCorePerpPositionOracle.sol" ;;
+        "HyperCoreSpotOracle") echo "src/accounting/oracles/HyperCoreSpotOracle.sol" ;;
+        # HyperCore CoreWriter family (HyperEVM only). The USDC-perp deposit key is an INSTANCE of
+        # ApproveAndHyperCoreDepositHook; `get_artifact_contract_name` maps the key onto the contract.
+        "HyperCoreAddApiWalletHook"|"HyperCoreUsdClassTransferHook"|"HyperCoreSendAssetHook"|"HyperCoreApproveBuilderFeeHook"|"HyperCoreGasTopUpHook"|"HyperCoreSetUnifiedAccountHook"|"HyperCoreSetPortfolioMarginAccountHook"|"HyperCoreSetStandardAccountHook"|"HyperCoreLendSupplyHook"|"HyperCoreLendWithdrawHook")
+            echo "src/hooks/hypercore/$contract_name.sol" ;;
+        "ApproveAndHyperCoreDepositUsdcPerpHook"|"ApproveAndHyperCoreDepositUsdcSpotHook") echo "src/hooks/hypercore/ApproveAndHyperCoreDepositHook.sol" ;;
         "GyldBondRegistry") echo "src/accounting/oracles/GyldBondRegistry.sol" ;;
         "GyldBondYieldSourceOracle") echo "src/accounting/oracles/GyldBondYieldSourceOracle.sol" ;;
         "GyldTradePolicy") echo "src/accounting/oracles/GyldTradePolicy.sol" ;;
@@ -977,6 +1000,7 @@ get_artifact_contract_name() {
     case $contract_name in
         "ApproveAndTradeGyldBondCashInHook"|"ApproveAndTradeGyldBondBondInHook")
             echo "ApproveAndTradeGyldBondHook" ;;
+        "ApproveAndHyperCoreDepositUsdcPerpHook"|"ApproveAndHyperCoreDepositUsdcSpotHook") echo "ApproveAndHyperCoreDepositHook" ;;
         *) echo "$contract_name" ;;
     esac
 }
