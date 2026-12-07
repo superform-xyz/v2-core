@@ -8,6 +8,7 @@ import { MODULE_TYPE_EXECUTOR } from "modulekit/accounts/kernel/types/Constants.
 import { RhinestoneModuleKit, ModuleKitHelpers, AccountInstance, UserOpData } from "modulekit/ModuleKit.sol";
 import { ExecutionReturnData } from "modulekit/test/RhinestoneModuleKit.sol";
 import { VmSafe } from "forge-std/Vm.sol";
+import { console2 } from "forge-std/console2.sol";
 
 // Superform
 import { ISuperExecutor } from "../../src/interfaces/ISuperExecutor.sol";
@@ -200,6 +201,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
 
         // all pending, nothing held, nothing claimable
         (uint256 held, uint256 pending, uint256 claimable,,) = oracle.getAsyncStateBreakdown(NEST_VAULT, strategy);
+        console2.log("  oracle held / pending / claimable:", held, pending, claimable);
         assertEq(held, 0, "no held value once escrowed");
         assertGt(pending, 0, "pending carries the whole position");
         assertEq(claimable, 0, "nothing claimable yet");
@@ -210,6 +212,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         _fulfil(SHARES / 2);
 
         (held, pending, claimable,,) = oracle.getAsyncStateBreakdown(NEST_VAULT, strategy);
+        console2.log("  oracle held / pending / claimable:", held, pending, claimable);
         assertEq(held, 0, "still nothing held");
         assertApproxEqAbs(pending, INestVault(NEST_VAULT).convertToAssets(SHARES / 2), 1, "half still pending");
         assertApproxEqAbs(claimable, INestVault(NEST_VAULT).convertToAssets(SHARES / 2), 1, "half now claimable");
@@ -286,6 +289,13 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
 
     /// @notice `inspect()` commits the vault, so a signed leaf pins which vault the Strategy may exit.
     function test_Inspect_CommitsTheNestVault() public view {
+        console2.log(
+            "  request leaf:", vm.toString(ISuperHookInspector(REQUEST_REDEEM_HOOK).inspect(_requestRedeemData(SHARES)))
+        );
+        console2.log("  claim leaf  :", vm.toString(ISuperHookInspector(REDEEM_HOOK).inspect(_redeemData(SHARES))));
+        console2.log(
+            "  approve leaf:", vm.toString(ISuperHookInspector(APPROVE_ERC20_HOOK).inspect(_approveData(SHARES)))
+        );
         assertEq(
             ISuperHookInspector(REQUEST_REDEEM_HOOK).inspect(_requestRedeemData(SHARES)),
             abi.encodePacked(NEST_VAULT),
@@ -350,6 +360,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /// @dev A dangling allowance would let the vault pull more shares without a new signed intent.
     function test_Request_ConsumesAllowanceExactly() public {
         _approveAndRequest(SHARES);
+        console2.log("  residual share allowance:", IERC20(NOPAL).allowance(strategy, NEST_VAULT));
         assertEq(IERC20(NOPAL).allowance(strategy, NEST_VAULT), 0, "no standing share approval may remain");
     }
 
@@ -405,7 +416,11 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
             oracle.getTVLByOwnerOfShares(NEST_VAULT, strategy), _assets(SHARES, 1_250_000), "pending follows the mark"
         );
 
+        // snapshot across the fulfilment itself: Nest marks the request claimable, it does not pay out
+        uint256 usdcAtFill = IERC20(ARC_USDC).balanceOf(strategy);
         _fulfil(SHARES / 2); // t2, half filled at 1.25
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), usdcAtFill, "fulfilment must not move USDC to the Strategy");
+
         uint256 lockedAssets = INestVault(NEST_VAULT).maxWithdraw(strategy);
         assertEq(lockedAssets, _assets(SHARES / 2, 1_250_000), "claimable locked at the fulfilment mark");
 
@@ -467,6 +482,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         vm.prank(strategy);
         (bool ok, bytes memory ret) =
             NEST_VAULT.call(abi.encodeWithSignature("cancelRedeemRequest(uint256,address)", 0, strategy));
+        console2.log("  direct cancelRedeemRequest ok / revert bytes:", ok, ret.length);
         assertFalse(ok, "cancelRedeemRequest must not succeed");
         assertEq(ret.length, 0, "no selector and no revert reason: the function does not exist");
 
@@ -479,8 +495,10 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /// @dev The capability exists on the vault; only the hook is missing.
     function test_NestNativeCancel_ReturnsSharesButHasNoHook() public {
         _approveAndRequest(SHARES);
+        console2.log("  Nest native cancel: updateRedeem(0, controller, owner)");
         vm.prank(strategy);
         INestVault(NEST_VAULT).updateRedeem(0, strategy, strategy);
+        _snap("after cancel");
 
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), 0, "request withdrawn");
         assertEq(IERC20(NOPAL).balanceOf(strategy), SHARES, "shares returned to the Strategy");
@@ -500,6 +518,8 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /// @notice No receiver or controller field, so a signed exit cannot be pointed at a third party.
     /// @dev The length is pinned, so adding such a field breaks this test instead of widening a leaf quietly.
     function test_DataLayout_HasNoReceiverField() public view {
+        console2.log("  request data bytes:", _requestRedeemData(SHARES).length);
+        console2.log("  claim data bytes  :", _redeemData(SHARES).length);
         assertEq(_requestRedeemData(SHARES).length, 85, "header(32) + vault(20) + shares(32) + flag(1)");
         assertEq(_redeemData(SHARES).length, 85, "same shape for the claim leg");
     }
@@ -509,9 +529,11 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         bytes memory data = _redeemData(SHARES);
         assertEq(ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(data)[0], SHARES, "decode reads the amount");
 
+        console2.log("  decoded amount:", ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(data)[0]);
         uint256[] memory resized = new uint256[](1);
         resized[0] = SHARES / 4;
         bytes memory rewritten = ISuperHookOutflow(REDEEM_HOOK).replaceCalldataAmounts(data, resized);
+        console2.log("  resized amount:", ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(rewritten)[0]);
         assertEq(ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(rewritten)[0], SHARES / 4, "resize applied");
         assertEq(rewritten.length, data.length, "resize must not change the layout");
         assertEq(
@@ -528,6 +550,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /// @notice No position, no value: an unrelated address cannot inflate NAV.
     function test_Oracle_ZeroForUnrelatedAccount() public view {
         address stranger = address(0xDEAD);
+        console2.log("  stranger NAV:", oracle.getTVLByOwnerOfShares(NEST_VAULT, stranger));
         assertEq(oracle.getTVLByOwnerOfShares(NEST_VAULT, stranger), 0, "no position, no value");
         (uint256 held, uint256 pending, uint256 claimable,,) = oracle.getAsyncStateBreakdown(NEST_VAULT, stranger);
         assertEq(held + pending + claimable, 0, "every component zero");
@@ -535,6 +558,9 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
 
     /// @notice Rate, TVL and decimals stay readable on live Arc state. This is what the VN consumes.
     function test_Oracle_ReadsLiveRateAndTvl() public view {
+        console2.log("  live PPS:", oracle.getPricePerShare(NEST_VAULT));
+        console2.log("  vault TVL:", oracle.getTVL(NEST_VAULT));
+        console2.log("  share decimals:", oracle.decimals(NEST_VAULT));
         assertEq(oracle.getPricePerShare(NEST_VAULT), INestVault(NEST_VAULT).convertToAssets(1e6), "rate matches");
         assertGt(oracle.getTVL(NEST_VAULT), 0, "vault TVL readable");
         assertEq(oracle.decimals(NEST_VAULT), 6, "nOPAL is 6 dp");
@@ -547,6 +573,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         _exec1(REDEEM_HOOK, _redeemData(SHARES));
 
         uint256 held = IERC20(ARC_USDC).balanceOf(strategy);
+        console2.log("  claimed USDC available to repay:", held);
         assertGt(held, 0, "claim landed");
         address sink = makeAddr("morphoRepaymentSink");
         vm.prank(strategy);
@@ -558,6 +585,25 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /*//////////////////////////////////////////////////////////////
                              HELPERS
     //////////////////////////////////////////////////////////////*/
+
+    /// @dev One line of Strategy state, so a `-vv` run reads as evidence rather than just PASS lines.
+    function _snap(string memory tag) internal view {
+        console2.log(
+            string.concat("  ", tag, " | nOPAL / pending / claimable:"),
+            IERC20(NOPAL).balanceOf(strategy),
+            INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy),
+            INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy)
+        );
+    }
+
+    /// @dev USDC held by the Strategy, the only balance that can fund a Morpho repayment.
+    function _snapUsdc(string memory tag) internal view {
+        console2.log(
+            string.concat("  ", tag, " | strategy USDC / maxWithdraw:"),
+            IERC20(ARC_USDC).balanceOf(strategy),
+            INestVault(NEST_VAULT).maxWithdraw(strategy)
+        );
+    }
 
     /// @dev Arc USDC is the gas token behind a facade whose transfer path a forked EVM cannot execute.
     /// @dev Etch a plain ERC-20 so the payout leg runs. Nothing else about the vault changes.
@@ -574,6 +620,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
             NEST_ACCOUNTANT, abi.encodeWithSignature("getRateInQuoteSafe(address)", ARC_USDC), abi.encode(ratePerShare)
         );
         assertEq(INestVault(NEST_VAULT).convertToAssets(1e6), ratePerShare, "mark override did not take");
+        console2.log("  mark set (PPS 6dp):", ratePerShare);
     }
 
     /// @dev Assets for `shares` at `ratePerShare`, both 6 dp.
@@ -583,8 +630,11 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
 
     /// @dev Role-gated to the Safe Nest's RolesAuthority approves.
     function _fulfil(uint256 shares) internal {
+        console2.log("  Nest fulfils shares:", shares);
         vm.prank(NEST_FULFILLER);
         INestVault(NEST_VAULT).fulfillRedeem(strategy, shares);
+        _snap("after fulfil ");
+        _snapUsdc("after fulfil ");
     }
 
     function _approveAndRequest(uint256 shares) internal returns (ExecutionReturnData memory) {
@@ -594,7 +644,10 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         bytes[] memory datas = new bytes[](2);
         datas[0] = _approveData(shares);
         datas[1] = _requestRedeemData(shares);
-        return _exec(hooks, datas);
+        console2.log("  approve+request shares:", shares);
+        ExecutionReturnData memory ret = _exec(hooks, datas);
+        _snap("after request");
+        return ret;
     }
 
     /// @dev ApproveERC20Hook: token(52) spender(72) amount(92) usePrevHookAmount(124)
@@ -622,7 +675,22 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         hooks[0] = hook;
         bytes[] memory datas = new bytes[](1);
         datas[0] = data;
-        return _exec(hooks, datas);
+        console2.log("  exec hook:", _hookName(hook));
+        ExecutionReturnData memory ret = _exec(hooks, datas);
+        console2.log("    userOp failed:", _sawUserOpRevert(ret));
+        _snap("after exec  ");
+        _snapUsdc("after exec  ");
+        return ret;
+    }
+
+    /// @dev Readable name for the deployed hook under test.
+    function _hookName(address hook) internal pure returns (string memory) {
+        if (hook == REQUEST_REDEEM_HOOK) return "RequestRedeem7540VaultHook";
+        if (hook == REDEEM_HOOK) return "Redeem7540VaultHook";
+        if (hook == WITHDRAW_HOOK) return "Withdraw7540VaultHook";
+        if (hook == CANCEL_REDEEM_HOOK) return "CancelRedeemRequest7540Hook";
+        if (hook == APPROVE_ERC20_HOOK) return "ApproveERC20Hook";
+        return "unknown";
     }
 
     function _exec(address[] memory hooks, bytes[] memory datas) internal returns (ExecutionReturnData memory) {
