@@ -19,6 +19,7 @@ import { SuperExecutor } from "../../src/executors/SuperExecutor.sol";
 import { SuperNativePaymaster } from "../../src/paymaster/SuperNativePaymaster.sol";
 import { ERC7540YieldSourceOracle } from "../../src/accounting/oracles/ERC7540YieldSourceOracle.sol";
 import { ISuperHookInspector, ISuperHookInflowOutflow, ISuperHookOutflow } from "../../src/interfaces/ISuperHook.sol";
+import { BaseHook } from "../../src/hooks/BaseHook.sol";
 import { Helpers } from "../utils/Helpers.sol";
 import { InternalHelpers } from "../utils/InternalHelpers.sol";
 
@@ -89,6 +90,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     address internal constant ARC_USDC = 0x3600000000000000000000000000000000000000; // native-USDC facade
     address internal constant NOPAL_WHALE = 0xEfdD463EE1081f17Cd3A23D2D947c5cD09a1DE76; // ~244k nOPAL
     address internal constant NEST_FULFILLER = 0x4371e7eC29BbB60872E15C5123C3CaC948967Eb7; // authority-approved
+    address internal constant NEST_ACCOUNTANT = 0x2afa49257C960dB6d9D7114EEb085c2db1CCD98e; // supplies the PPS
 
     // ── deployed Superform contracts on Arc
     // ─────────────────────────────────────
@@ -367,7 +369,7 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), SHARES, "second accumulates, not replaces");
         assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "both tranches escrowed");
 
-        // one fulfilment settles the combined total
+        // Nest can fulfil the combined pending balance in one batch
         _fulfil(SHARES);
         assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy), SHARES, "combined request fulfilled");
     }
@@ -383,6 +385,52 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
 
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), intended * 2, "retry doubles the request");
         assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "and escrows shares the operator did not mean to commit");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+            MARK MOVES BETWEEN FULFILMENT AND CLAIM
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Fulfilment locks the claimable amount in assets; only the unfilled remainder follows the mark.
+    /// @dev At a constant mark this is indistinguishable from repricing the filled shares, so the mark is moved
+    ///      three times: before the request, before the fulfilment, and again before the claim.
+    /// @dev The oracle must value claimable from `maxWithdraw`, not `convertToAssets(claimableShares)`. After a
+    ///      drop the two differ, and only the first matches what the vault will actually pay.
+    function test_MarkMovesBeforeClaim_OnlyPendingReprices() public {
+        _setMark(1_200_000); // t0
+        _approveAndRequest(SHARES);
+
+        _setMark(1_250_000); // t1, realized gain while pending
+        assertEq(
+            oracle.getTVLByOwnerOfShares(NEST_VAULT, strategy), _assets(SHARES, 1_250_000), "pending follows the mark"
+        );
+
+        _fulfil(SHARES / 2); // t2, half filled at 1.25
+        uint256 lockedAssets = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        assertEq(lockedAssets, _assets(SHARES / 2, 1_250_000), "claimable locked at the fulfilment mark");
+
+        _setMark(1_150_000); // t3, realized loss after the fill, before the claim
+        uint256 usdcBefore = IERC20(ARC_USDC).balanceOf(strategy);
+
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy), SHARES / 2, "claimable shares unchanged");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), lockedAssets, "claimable assets stay locked");
+        assertEq(
+            INestVault(NEST_VAULT).convertToAssets(SHARES / 2),
+            _assets(SHARES / 2, 1_150_000),
+            "the same shares priced at the new mark are worth less"
+        );
+        assertLt(_assets(SHARES / 2, 1_150_000), lockedAssets, "so a repricing oracle would under-report");
+
+        (, uint256 pendingValue, uint256 claimableValue,,) = oracle.getAsyncStateBreakdown(NEST_VAULT, strategy);
+        assertEq(claimableValue, lockedAssets, "oracle reports the locked amount, not the repriced one");
+        assertEq(pendingValue, _assets(SHARES / 2, 1_150_000), "oracle reprices only the remainder");
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), usdcBefore, "no USDC arrives before the claim");
+
+        // compare the real delta against maxWithdraw read just before claiming, not against a derived figure
+        uint256 withdrawableAtClaim = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        _exec1(REDEEM_HOOK, _redeemData(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy)));
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy) - usdcBefore, withdrawableAtClaim, "paid exactly what was locked");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), SHARES / 2, "remainder still pending");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -414,8 +462,16 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     /// @dev So a cancel path, if the pilot needs one, is the only other Nest-specific hook.
     function test_DeployedCancelHook_UnsupportedByNest() public {
         _approveAndRequest(SHARES);
-        ExecutionReturnData memory ret = _exec1(CANCEL_REDEEM_HOOK, _cancelData());
-        assertTrue(_sawUserOpRevert(ret), "cancelRedeemRequest is not implemented by the Nest vault");
+
+        // the selector is absent, so the revert carries no data at all; assert that directly
+        vm.prank(strategy);
+        (bool ok, bytes memory ret) =
+            NEST_VAULT.call(abi.encodeWithSignature("cancelRedeemRequest(uint256,address)", 0, strategy));
+        assertFalse(ok, "cancelRedeemRequest must not succeed");
+        assertEq(ret.length, 0, "no selector and no revert reason: the function does not exist");
+
+        // and through the hook, the user op fails
+        assertTrue(_sawUserOpRevert(_exec1(CANCEL_REDEEM_HOOK, _cancelData())), "hook path fails too");
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), SHARES, "request still open");
     }
 
@@ -434,10 +490,10 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
                    HOOK-LEVEL VALIDATION AND LAYOUT
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice A zero-share request is refused by the hook before reaching Nest.
+    /// @notice A zero-share request is refused by the hook with `AMOUNT_NOT_VALID`, before reaching Nest.
     function test_ZeroShares_RefusedByHook() public {
         ExecutionReturnData memory ret = _exec1(REQUEST_REDEEM_HOOK, _requestRedeemData(0));
-        assertTrue(_sawUserOpRevert(ret), "zero amount must be refused");
+        assertTrue(_revertedWithSelector(ret, BaseHook.AMOUNT_NOT_VALID.selector), "expected AMOUNT_NOT_VALID");
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), 0, "nothing pending");
     }
 
@@ -512,6 +568,19 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         deal(ARC_USDC, NOPAL, 10_000_000e6);
     }
 
+    /// @dev Overrides the PPS the vault reads. The accountant's rate is the vault's `convertToAssets(1e6)`.
+    function _setMark(uint256 ratePerShare) internal {
+        vm.mockCall(
+            NEST_ACCOUNTANT, abi.encodeWithSignature("getRateInQuoteSafe(address)", ARC_USDC), abi.encode(ratePerShare)
+        );
+        assertEq(INestVault(NEST_VAULT).convertToAssets(1e6), ratePerShare, "mark override did not take");
+    }
+
+    /// @dev Assets for `shares` at `ratePerShare`, both 6 dp.
+    function _assets(uint256 shares, uint256 ratePerShare) internal pure returns (uint256) {
+        return (shares * ratePerShare) / 1e6;
+    }
+
     /// @dev Role-gated to the Safe Nest's RolesAuthority approves.
     function _fulfil(uint256 shares) internal {
         vm.prank(NEST_FULFILLER);
@@ -561,6 +630,21 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
             ISuperExecutor.ExecutorEntry({ hooksAddresses: hooks, hooksData: datas });
         UserOpData memory userOpData = _getExecOps(instance, superExecutor, abi.encode(entry));
         return executeOpsThroughPaymaster(userOpData, superNativePaymaster, 1e18);
+    }
+
+    /// @dev Reverted with a blob containing this 4-byte selector.
+    function _revertedWithSelector(ExecutionReturnData memory ret, bytes4 sel) internal pure returns (bool) {
+        bytes32 topic = keccak256("UserOperationRevertReason(bytes32,address,uint256,bytes)");
+        for (uint256 i; i < ret.logs.length; ++i) {
+            if (ret.logs[i].topics.length == 0 || ret.logs[i].topics[0] != topic) continue;
+            bytes memory blob = ret.logs[i].data;
+            for (uint256 j; j + 4 <= blob.length; ++j) {
+                if (blob[j] == sel[0] && blob[j + 1] == sel[1] && blob[j + 2] == sel[2] && blob[j + 3] == sel[3]) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// @dev Reverted AND the blob contains `needle`, so a test cannot pass on an unrelated failure.
