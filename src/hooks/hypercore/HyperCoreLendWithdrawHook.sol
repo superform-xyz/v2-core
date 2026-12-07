@@ -69,9 +69,11 @@ contract HyperCoreLendWithdrawHook is BaseHyperCoreWriterHook {
     }
 
     /// @inheritdoc ISuperHookInspector
-    /// @dev Writer plus the token index, so a root commits to one token rather than any index.
+    /// @dev Writer plus the token, so a root commits to one token rather than any index.
+    /// @dev The index is widened to a 20-byte address: the off-chain root generator concatenates only
+    ///      address-sized args, so a uint64 would produce a leaf it cannot emit.
     function inspect(bytes calldata data) external view override returns (bytes memory) {
-        return abi.encodePacked(CORE_WRITER, BytesLib.toUint64(data, TOKEN_POSITION));
+        return abi.encodePacked(CORE_WRITER, address(uint160(BytesLib.toUint64(data, TOKEN_POSITION))));
     }
 
     /*//////////////////////////////////////////////////////////////

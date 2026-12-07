@@ -17,6 +17,8 @@ import { BaseHyperCoreWriterHook } from "./BaseHyperCoreWriterHook.sol";
 /// @dev Persistent setting; the exit is a separate intent via HyperCoreSetStandardAccountHook. Under Unified
 ///      mode usdClassTransfer, spotSend and usdSend are rejected and only sendAsset moves funds; the same is
 ///      expected for PM but not yet verified.
+/// @dev ALLOW-LISTING THIS LEAF DOES NOT CONTROL THE MODE. Hyperliquid exposes `agentSetAbstraction`, so any
+///      approved API wallet can switch the account's mode without this hook. Treat the leaf as one path, not a gate.
 contract HyperCoreSetPortfolioMarginAccountHook is BaseHyperCoreWriterHook {
     uint256 private constant DATA_LENGTH = 52;
     uint8 private constant PORTFOLIO_MARGIN_ACCOUNT = 3;

@@ -10,13 +10,19 @@ pragma solidity 0.8.30;
 ///      in the pair's quote token. Decimals come from `getTokenInfo`.
 /// @dev One row per input, in input order. Pricing is opt-in: `spotIndex == NO_SPOT_INDEX` gives an unpriced row;
 ///      otherwise the pair's base must be the queried token and its quote must be `quoteToken`, or the call
-///      reverts. A zero price reverts too. `spotPx` is the last-trade price of that pair, not a TWAP; where a
-///      reserve exists, `getReserveState(token).oraclePx` is the more robust price.
+///      reverts. A zero price reverts too. `spotPx` is the pair's current price as HyperCore reports it, not a
+///      TWAP; where a reserve exists, `getReserveState(token).oraclePx` is the more robust price.
+/// @dev UNDER PORTFOLIO MARGIN THE SPOT ROWS CAN ALL READ ZERO. Observed live: the whole balance of a token with
+///      a lending reserve migrates into lending supply, and debt appears only as lending borrow. Spot plus perp
+///      alone then understates the account badly. A consumer must value
+///      `spot + lending supply - lending borrow + perp`, which reproduced Hyperliquid's own figure to about 1%.
 /// @dev `getLendingSnapshot` first reads the token's reserve (0x812, strict), so an unknown or non-lendable token
 ///      reverts. Only then is 0x811 read leniently: it fails for an (account, token) with no lending entry, so each
 ///      row carries `hasEntry`. False means "no entry, or 0x811 did not answer" (a 0x811-only fault or the gas cap
 ///      look the same); do not read the value fields of such a row, and corroborate liabilities off-chain before
-///      netting them into a NAV. A false row still burns the full per-read gas cap. Everything else fails closed
+///      netting them into a NAV. A false row still burns the full per-read gas cap, but for LIABILITIES pass every
+///      borrowable reserve anyway (live: USDC and USDT0 carry borrows): a borrow in a reserve you did not query is
+///      invisible, so trimming the token list to save gas can hide debt. Everything else fails closed
 ///      (`PRECOMPILE_CALL_FAILED`, `PRECOMPILE_BAD_RETURN`, `INSUFFICIENT_GAS`), with no partial snapshot.
 /// @dev Values are HyperCore state as of block construction, so a CoreWriter action in the same transaction is
 ///      not visible yet. Not for ERC-4337 validation (ERC-7562). No precompile reports the account's abstraction

@@ -264,11 +264,14 @@ contract HyperCoreLendHooksTest is Helpers {
         assertEq(withdraw.amountRoles(data).length, 0);
     }
 
-    /// @dev `inspect` pins the token index next to the writer, so a root commits to one token.
-    function testFuzz_Inspect_IsWriterPlusToken(uint64 token, uint64 amountWei) public view {
+    /// @dev `inspect` pins the token next to the writer, widened to an address so the off-chain root
+    ///      generator can emit the leaf. 40 bytes, two address-sized words.
+    function testFuzz_Inspect_IsWriterPlusTokenAsAddress(uint64 token, uint64 amountWei) public view {
         bytes memory data = abi.encodePacked(bytes32(0), bytes20(0), token, amountWei);
-        assertEq(supply.inspect(data), abi.encodePacked(CORE_WRITER, token));
-        assertEq(withdraw.inspect(data), abi.encodePacked(CORE_WRITER, token));
+        bytes memory expected = abi.encodePacked(CORE_WRITER, address(uint160(token)));
+        assertEq(supply.inspect(data), expected);
+        assertEq(withdraw.inspect(data), expected);
+        assertEq(supply.inspect(data).length, 40, "leaf must be address-sized words only");
     }
 
     function test_Inspect_ShortDataReverts() public {
