@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-02T14:28:48Z",
+  "generatedAt": "2026-12-07T02:42:56Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -5755,6 +5755,7 @@
           "1": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "56": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "4663": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
+          "5042": "0xBf8d32Ea5FE082Faae6aB3dF2E12954E4Be64557",
           "8453": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "42161": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
           "43114": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6"
@@ -5768,6 +5769,7 @@
           "137": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "146": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "4663": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
+          "5042": "0x93312a04240Aff8A372a00568ed8e9bCd1852d12",
           "8453": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "42161": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
           "43114": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
@@ -5779,6 +5781,7 @@
           "1",
           "56",
           "4663",
+          "5042",
           "8453",
           "42161",
           "43114"
@@ -5792,6 +5795,7 @@
           "137",
           "146",
           "4663",
+          "5042",
           "8453",
           "42161",
           "43114",
