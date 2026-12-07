@@ -274,6 +274,7 @@
         "SuperValidatorV2": "0x231f9B0fE2554C5b37E92dF51393CcF71F82acE3",
         "SuperVaultYieldSourceOracle": "0xeEbb42210D8a8B165dCF154b325C588EE8dF149A",
         "SuperYieldSourceOracle": "0x98F0682ef39dE9cd6028D91090Be6EdAE129f52D",
+        "Swap1InchHook": "0x93312a04240Aff8A372a00568ed8e9bCd1852d12",
         "SwapKyberSwapHook": "0x4819FE82e6224759c6E41960AC6c85d973f19Bd7",
         "SwapPancakeSwapHook": "0x37E60113705eF4a70EF9f247182100cb0A753011",
         "TransferERC20Hook": "0x0234Da531FfB8765397aB8Ee91Db448963F545f2",
@@ -2024,7 +2025,7 @@
         "SuperValidatorV2": "0x231f9B0fE2554C5b37E92dF51393CcF71F82acE3",
         "SuperVaultYieldSourceOracle": "0xeEbb42210D8a8B165dCF154b325C588EE8dF149A",
         "SuperYieldSourceOracle": "0x98F0682ef39dE9cd6028D91090Be6EdAE129f52D",
-        "Swap1InchHook": "0xc3C5D48Eab5D0bA51E9f8a36CD6aA85fe92Ea246",
+        "Swap1InchHook": "0xf407Dc680d754cDfd089225fcA3FEaC759085c61",
         "SwapKyberSwapHook": "0x4819FE82e6224759c6E41960AC6c85d973f19Bd7",
         "SwapPancakeSwapHook": "0x82b513dfB793c7cb489aA2A239A703D188A31309",
         "SwapUniswapV4Hook": "0x14A7EF2e1AC711FCa10C3Dfc71bFF01bEa8e9714",
@@ -2663,5 +2664,5 @@
       }
     }
   },
-  "updated_at": "2026-12-02T14:24:35Z"
+  "updated_at": "2026-12-07T03:03:24Z"
 }
