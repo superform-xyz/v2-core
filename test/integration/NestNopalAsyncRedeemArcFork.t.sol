@@ -356,7 +356,9 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Two requests accumulate into one pending total; the second does not replace the first.
-    /// @dev A staged unwind depends on this. ERC-7540 does not guarantee it, so assert it against the live vault.
+    /// @dev ERC-7540 requires this for `requestId == 0`: the Vault must use purely the controller to
+    ///      discriminate request state, so there is no per-request identity to overwrite.
+    /// @dev Asserted against the live vault because a staged unwind depends on it.
     function test_SequentialRequests_Accumulate() public {
         _approveAndRequest(SHARES / 2);
         assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), SHARES / 2, "first request");
@@ -368,6 +370,19 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         // one fulfilment settles the combined total
         _fulfil(SHARES);
         assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy), SHARES, "combined request fulfilled");
+    }
+
+    /// @notice An identical resubmission double-books: pending becomes twice the intended size.
+    /// @dev The flip side of accumulation. An uncertain submission must never be retried blind; confirm the
+    ///      original receipt first, because there is no request id to make the retry idempotent.
+    function test_IdenticalResubmission_DoubleBooks() public {
+        _approveAndRequest(SHARES / 2);
+        uint256 intended = INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy);
+
+        _approveAndRequest(SHARES / 2); // same payload again, as a blind retry would
+
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), intended * 2, "retry doubles the request");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "and escrows shares the operator did not mean to commit");
     }
 
     /*//////////////////////////////////////////////////////////////
