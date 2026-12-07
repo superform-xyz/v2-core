@@ -21,6 +21,8 @@ import { ISuperHook, ISuperHookInspector } from "../../interfaces/ISuperHook.sol
 ///      silently.
 /// @dev Under Portfolio Margin idle USDC may already be auto-supplied; whether a manual supply is accepted there
 ///      is unconfirmed.
+/// @dev A collateral-only reserve pays no supply interest; supplying it only creates borrow capacity. Live, HYPE
+///      and UBTC have a positive LTV and a zero supply rate, while USDC and USDT0 are the borrowed side.
 /// @dev data has the following structure (standard 52-byte strategy header + hook-specific):
 /// @notice         bytes32 placeholder0 = BytesLib.toBytes32(data, 0);
 /// @notice         address placeholder1 = BytesLib.toAddress(data, 32);
@@ -70,9 +72,11 @@ contract HyperCoreLendSupplyHook is BaseHyperCoreWriterHook {
     }
 
     /// @inheritdoc ISuperHookInspector
-    /// @dev Writer plus the token index, so a root commits to one token rather than any index.
+    /// @dev Writer plus the token, so a root commits to one token rather than any index.
+    /// @dev The index is widened to a 20-byte address: the off-chain root generator concatenates only
+    ///      address-sized args, so a uint64 would produce a leaf it cannot emit.
     function inspect(bytes calldata data) external view override returns (bytes memory) {
-        return abi.encodePacked(CORE_WRITER, BytesLib.toUint64(data, TOKEN_POSITION));
+        return abi.encodePacked(CORE_WRITER, address(uint160(BytesLib.toUint64(data, TOKEN_POSITION))));
     }
 
     /*//////////////////////////////////////////////////////////////

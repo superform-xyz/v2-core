@@ -16,7 +16,9 @@ import { IHyperCoreSpotSnapshot } from "../../interfaces/accounting/IHyperCoreSp
 ///      and net; units differ from the perp oracle's (see the interface). Not for ERC-4337 validation.
 /// @dev Each read is capped at `PRECOMPILE_GAS_LIMIT`. A lending row is one strict 0x812 read (so an unknown or
 ///      non-lendable token reverts) plus one lenient 0x811 read; a no-entry row burns the full cap, so about four
-///      of them fit a 3M small block. Query only tokens expected to have entries.
+///      of them fit a 3M small block.
+/// @dev Do not trim the lending token list to save gas when the caller cares about debt: a borrow in a reserve
+///      that was not queried is invisible. Pass every borrowable reserve and batch across calls if gas requires.
 contract HyperCoreSpotOracle is IHyperCoreSpotSnapshot {
     /*//////////////////////////////////////////////////////////////
                                  CONSTANTS

@@ -756,4 +756,21 @@ contract HyperCoreReadLibTest is Test {
         assertEq(info.maxLeverage, maxLev);
         assertEq(info.onlyIsolated, onlyIso);
     }
+
+    /*//////////////////////////////////////////////////////////////
+                         GAS FLOOR IS PINNED
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev The floor exists so EIP-150 cannot clamp a read below the cap and make a VALID read look like an
+    ///      invalid index. Pinned, because lowering it to the bare 64/63 minimum still passes every other test.
+    function test_MinCallerGas_IsPinnedAboveTheEip150Minimum() public pure {
+        uint256 cap = HyperCoreReadLib.PRECOMPILE_GAS_LIMIT;
+        uint256 floor_ = HyperCoreReadLib.MIN_CALLER_GAS;
+        assertEq(cap, 500_000, "per-read cap changed");
+        assertEq(floor_, 520_000, "caller gas floor changed");
+        // 64/63 of the cap is the bare minimum that forwards the full cap; the floor must clear it with margin
+        uint256 bare = (cap * 64) / 63 + 1;
+        assertGt(floor_, bare, "floor must exceed the bare EIP-150 minimum");
+        assertGe(floor_ - bare, 12_000, "margin for the check and decoding must be kept");
+    }
 }

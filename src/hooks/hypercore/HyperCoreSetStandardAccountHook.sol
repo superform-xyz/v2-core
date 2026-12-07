@@ -17,6 +17,8 @@ import { BaseHyperCoreWriterHook } from "./BaseHyperCoreWriterHook.sol";
 ///      Confirm the mode off-chain afterwards.
 /// @dev Should an exit ever go through on a non-flat account, the spot leg stops collateralising the short.
 ///      Allow-list this leaf separately from the PM one.
+/// @dev ALLOW-LISTING THIS LEAF DOES NOT CONTROL THE MODE. Hyperliquid exposes `agentSetAbstraction`, so any
+///      approved API wallet can switch the account's mode without this hook. Treat the leaf as one path, not a gate.
 contract HyperCoreSetStandardAccountHook is BaseHyperCoreWriterHook {
     uint256 private constant DATA_LENGTH = 52;
     uint8 private constant STANDARD_ACCOUNT = 1;
