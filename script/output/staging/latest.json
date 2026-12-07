@@ -1428,7 +1428,7 @@
         "SuperValidatorV2": "0x4E44467EF4bdBe3fc768708FDbc1f6267f4FF916",
         "SuperVaultYieldSourceOracle": "0x2339E250Cc72694BFea62C594B267270d728fD2b",
         "SuperYieldSourceOracle": "0x03f1d66d67BDacD1d417d884a59733f3Af626c62",
-        "Swap1InchHook": "0x32dFfD554432548fD007bCb893e7B9cfB4d0efC6",
+        "Swap1InchHook": "0xb1bb1D0CEf4F3939DfbDa0e3484c8A24cA61c947",
         "SwapKyberSwapHook": "0x3938aD80BB2840D2FC80b67fB26E95528ecb05a8",
         "SwapPancakeSwapHook": "0xffb2a551c08fCC8B4B9d917FADB57B5E40880635",
         "SwapUniswapV4Hook": "0x7e235c169eD3fe1F50B2b62CbF0ea9EAa8a499e1",
@@ -1646,5 +1646,5 @@
       }
     }
   },
-  "updated_at": "2026-12-07T02:38:08Z"
+  "updated_at": "2026-12-07T03:03:24Z"
 }
