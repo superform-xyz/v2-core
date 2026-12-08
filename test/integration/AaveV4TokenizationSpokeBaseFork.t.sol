@@ -14,7 +14,7 @@ import { console2 } from "forge-std/console2.sol";
 import { ISuperExecutor } from "../../src/interfaces/ISuperExecutor.sol";
 import { ISuperLedgerConfiguration } from "../../src/interfaces/accounting/ISuperLedgerConfiguration.sol";
 import { ISuperNativePaymaster } from "../../src/interfaces/ISuperNativePaymaster.sol";
-import { ISuperHookInspector } from "../../src/interfaces/ISuperHook.sol";
+import { ISuperHookInspector, ISuperHookInflowOutflow, ISuperHookOutflow } from "../../src/interfaces/ISuperHook.sol";
 import { SuperLedgerConfiguration } from "../../src/accounting/SuperLedgerConfiguration.sol";
 import { SuperLedger } from "../../src/accounting/SuperLedger.sol";
 import { SuperExecutor } from "../../src/executors/SuperExecutor.sol";
@@ -249,15 +249,53 @@ contract AaveV4TokenizationSpokeBaseFork is Helpers, RhinestoneModuleKit, Intern
     /// @notice LP redemption completes only once the borrower repays and liquidity returns.
     /// @dev The sequencing the cap decision needs: a redemption request larger than Hub liquidity is served in
     ///      two parts, and the second part waits on a repayment, not on us.
+    /// @dev Both tranches run through the DEPLOYED Redeem4626VaultHook, executed as the Strategy. The first is
+    ///      sized the way the OMS has to size it: from `maxRedeem(strategy)`, the currently redeemable shares,
+    ///      not from the position's value. It pays only the USDC the Hub actually holds and leaves the rest of
+    ///      the shares in place, pending, until liquidity returns.
     function test_HighUtilisation_LpRedemptionCompletesAfterRepay() public {
         _supply(SUPPLY);
         uint256 borrowed = _driveUtilisationHigh();
 
-        // part one: drain what liquidity there is
-        uint256 firstTranche = IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy);
-        vm.prank(strategy);
-        IERC4626(TOKENIZATION_SPOKE).withdraw(firstTranche, strategy, strategy);
+        uint256 sharesBefore = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        uint256 positionValue = oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy);
+        uint256 hubLiquidity = IERC20(USDC).balanceOf(EQUITIES_HUB);
+
+        // part one: size the hook from the redeemable shares, not from the position
+        uint256 redeemableShares = IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy);
+        uint256 redeemableAssets = IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy);
+        assertLt(redeemableShares, sharesBefore, "precondition: queue demand exceeds Hub liquidity");
+
+        // a hook sized from the position (NAV) instead of from maxRedeem is refused outright; nothing is paid,
+        // nothing is burnt. (Not "+1 share": one share more can still round to the same asset amount.)
+        uint256 snap = vm.snapshotState();
+        ExecutionReturnData memory tooLarge = _redeem(sharesBefore);
+        assertTrue(_userOpFailed(tooLarge), "a hook sized from the position must fail through the hook");
+        assertEq(IERC20(USDC).balanceOf(strategy), 0, "no partial payout on a refused tranche");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), sharesBefore, "no shares burnt on a refused tranche");
+        vm.revertToState(snap);
+
+        ExecutionReturnData memory first = _redeem(redeemableShares);
+        assertFalse(_userOpFailed(first), "the capped first tranche must execute through the hook");
+
+        uint256 firstTranche = IERC20(USDC).balanceOf(strategy);
+        assertApproxEqAbs(
+            firstTranche,
+            IERC4626(TOKENIZATION_SPOKE).convertToAssets(redeemableShares),
+            1,
+            "paid the converted value of the redeemed shares"
+        );
+        assertLe(firstTranche, redeemableAssets, "paid no more than maxWithdraw");
+        assertLe(firstTranche, hubLiquidity, "paid only USDC the Hub actually held");
+        assertLt(firstTranche, positionValue, "the first tranche is less than the position's value");
+        assertEq(
+            IERC20(TOKENIZATION_SPOKE).balanceOf(strategy),
+            sharesBefore - redeemableShares,
+            "the unredeemable shares stay held, pending"
+        );
+        assertLe(IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy), 1, "only rounding dust can be taken right now");
         assertGt(oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy), 0, "still owed");
+        _record("after first tranche (hook, sized from maxRedeem)");
 
         // the borrower repays
         deal(USDC, WHALE, borrowed);
@@ -267,13 +305,203 @@ contract AaveV4TokenizationSpokeBaseFork is Helpers, RhinestoneModuleKit, Intern
         vm.stopPrank();
         _record("after repay");
 
-        // part two: the remainder is now redeemable
+        // part two: the pending shares are now redeemable, through the same hook
         uint256 remaining = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        assertEq(remaining, sharesBefore - redeemableShares, "the pending shares are exactly what tranche one left");
+        assertEq(
+            IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy), remaining, "liquidity is back: all of them redeemable"
+        );
         ExecutionReturnData memory ret = _redeem(remaining);
         assertFalse(_userOpFailed(ret), "the rest redeems once liquidity is back");
         assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), 0, "position fully unwound");
         assertApproxEqAbs(IERC20(USDC).balanceOf(strategy), SUPPLY, 2, "LP made whole across the two tranches");
         _record("after full redemption");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                 HOOK SIZING UNDER A LIQUIDITY CAP
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Resizing a NAV-sized redeem payload down to `maxRedeem` through the hook's own sizing interface
+    ///         leaves the Merkle leaf untouched, so the signed root still authorises the resized hook.
+    /// @dev This is the OMS path: the leaf pins vault and owner, the share amount is a runtime field. A block
+    ///      sized from position value is cut to the redeemable shares without touching what was signed.
+    function test_HookSizing_ResizeToMaxRedeemKeepsTheLeaf() public {
+        _supply(SUPPLY);
+        _driveUtilisationHigh();
+
+        uint256 held = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        uint256 redeemable = IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy);
+        assertLt(redeemable, held, "precondition: the cap bites");
+
+        bytes memory navSized = _redeemData(held);
+        uint256[] memory sized = new uint256[](1);
+        sized[0] = redeemable;
+        bytes memory resized = ISuperHookOutflow(REDEEM_HOOK).replaceCalldataAmounts(navSized, sized);
+
+        // the sizing interface round-trips and only the amount moved
+        assertEq(ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(navSized)[0], held, "decodes the NAV size");
+        assertEq(ISuperHookInflowOutflow(REDEEM_HOOK).decodeAmounts(resized)[0], redeemable, "decodes the cap");
+        assertEq(resized.length, navSized.length, "same layout");
+        ISuperHookInflowOutflow.AmountMeta[] memory roles = ISuperHookInflowOutflow(REDEEM_HOOK).amountRoles(resized);
+        assertEq(uint256(roles[0].dir), uint256(ISuperHookInflowOutflow.Direction.IN), "amount flows in");
+        assertEq(uint256(roles[0].denom), uint256(ISuperHookInflowOutflow.Denomination.SHARES), "in shares");
+
+        // the leaf is identical, so no new signature is needed to shrink the block
+        assertEq(
+            ISuperHookInspector(REDEEM_HOOK).inspect(resized),
+            ISuperHookInspector(REDEEM_HOOK).inspect(navSized),
+            "resizing must not change the leaf"
+        );
+
+        // and the resized payload executes where the NAV-sized one is refused
+        ExecutionReturnData memory ret = _exec1(REDEEM_HOOK, resized);
+        assertFalse(_userOpFailed(ret), "resized hook executes");
+        assertApproxEqAbs(
+            IERC20(USDC).balanceOf(strategy),
+            IERC4626(TOKENIZATION_SPOKE).convertToAssets(redeemable),
+            1,
+            "paid the cap"
+        );
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), held - redeemable, "the rest is pending");
+    }
+
+    /// @notice With zero Hub liquidity `maxRedeem` is zero and the hook refuses a zero-sized block before
+    ///         the vault is touched. The position keeps its value throughout.
+    /// @dev The signal the strategy engine must honour: exit liquidity zero means skip the block, not fall back
+    ///      to NAV. The whale borrows the Hub dry to get there.
+    function test_ZeroLiquidity_MaxRedeemIsZeroAndTheHookRefusesZero() public {
+        _supply(SUPPLY);
+        uint256 value = oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy);
+
+        uint256 everything = IERC20(USDC).balanceOf(EQUITIES_HUB);
+        vm.prank(WHALE);
+        IAaveV4Spoke(MAG7_SPOKE).borrow(USDC_RESERVE_ID, everything, WHALE);
+        assertEq(IERC20(USDC).balanceOf(EQUITIES_HUB), 0, "the Hub is dry");
+
+        assertEq(IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy), 0, "no shares are redeemable");
+        assertEq(IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy), 0, "no USDC is withdrawable");
+        assertApproxEqAbs(oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy), value, 1, "value is intact");
+
+        uint256 sharesBefore = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        ExecutionReturnData memory ret = _redeem(IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy));
+        assertTrue(_userOpFailed(ret), "a zero-sized redeem is refused by the hook");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), sharesBefore, "no shares touched");
+        assertEq(IERC20(USDC).balanceOf(strategy), 0, "nothing paid");
+        _record("hub borrowed dry");
+    }
+
+    /// @notice A partial repayment unlocks exactly what came back: each tranche through the hook pays the USDC
+    ///         the Hub holds at that moment and the remainder stays pending until the next repayment.
+    /// @dev Three tranches: liquidity cap, then a third of the debt repaid, then the rest. The LP is made whole
+    ///      only at the end and never over-paid in between.
+    function test_HighUtilisation_PartialRepay_UnlocksOnlyWhatReturned() public {
+        _supply(SUPPLY);
+        uint256 borrowed = _driveUtilisationHigh();
+        uint256 held = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+
+        // tranche one: the liquidity cap
+        uint256 t1Shares = IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy);
+        assertFalse(_userOpFailed(_redeem(t1Shares)), "tranche one");
+        uint256 paidAfterT1 = IERC20(USDC).balanceOf(strategy);
+        assertLe(IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy), 1, "drained to dust");
+
+        // the borrower repays a third
+        uint256 thirdOfDebt = borrowed / 3;
+        deal(USDC, WHALE, thirdOfDebt);
+        vm.startPrank(WHALE);
+        IERC20(USDC).approve(MAG7_SPOKE, thirdOfDebt);
+        IAaveV4Spoke(MAG7_SPOKE).repay(USDC_RESERVE_ID, thirdOfDebt, WHALE);
+        vm.stopPrank();
+
+        uint256 hubAfterPartial = IERC20(USDC).balanceOf(EQUITIES_HUB);
+        uint256 t2Shares = IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy);
+        assertGt(t2Shares, 0, "some shares became redeemable");
+        assertLt(t2Shares, held - t1Shares, "but not all of the pending ones");
+        assertApproxEqAbs(IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy), hubAfterPartial, 1, "cap = Hub cash");
+
+        // tranche two: exactly what came back
+        assertFalse(_userOpFailed(_redeem(t2Shares)), "tranche two");
+        uint256 paidT2 = IERC20(USDC).balanceOf(strategy) - paidAfterT1;
+        assertApproxEqAbs(paidT2, hubAfterPartial, 1, "tranche two is the repaid liquidity, no more");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), held - t1Shares - t2Shares, "rest still pending");
+        assertGt(oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy), 0, "still owed");
+        _record("after partial repay + tranche two");
+
+        // the borrower clears the rest, tranche three completes
+        _repayAll();
+        uint256 t3Shares = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        assertEq(IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy), t3Shares, "everything redeemable again");
+        assertFalse(_userOpFailed(_redeem(t3Shares)), "tranche three");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), 0, "fully unwound");
+        assertApproxEqAbs(IERC20(USDC).balanceOf(strategy), SUPPLY, 3, "made whole across three tranches");
+    }
+
+    /// @notice Shares left pending by a capped tranche keep earning: the borrow that strands them is what pays
+    ///         them, so the LP ends above their supply once the second tranche clears.
+    /// @dev Pending is not loss. NAV of the pending shares rises while they wait, and the hook pays that value.
+    function test_HighUtilisation_PendingSharesKeepAccruingWhileStuck() public {
+        _supply(SUPPLY);
+        _driveUtilisationHigh();
+
+        uint256 t1Shares = IERC4626(TOKENIZATION_SPOKE).maxRedeem(strategy);
+        assertFalse(_userOpFailed(_redeem(t1Shares)), "tranche one");
+        uint256 paidT1 = IERC20(USDC).balanceOf(strategy);
+        uint256 pendingShares = IERC20(TOKENIZATION_SPOKE).balanceOf(strategy);
+        uint256 pendingValueBefore = oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy);
+
+        vm.warp(block.timestamp + 90 days);
+
+        uint256 pendingValueAfter = oracle.getTVLByOwnerOfShares(TOKENIZATION_SPOKE, strategy);
+        assertGt(pendingValueAfter, pendingValueBefore, "pending shares accrued while stuck");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), pendingShares, "no shares moved");
+        assertLe(IERC4626(TOKENIZATION_SPOKE).maxWithdraw(strategy), 1, "still no liquidity, only value");
+
+        _repayAll();
+        assertFalse(_userOpFailed(_redeem(pendingShares)), "tranche two after repay");
+        uint256 total = IERC20(USDC).balanceOf(strategy);
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(strategy), 0, "fully unwound");
+        assertApproxEqAbs(total - paidT1, pendingValueAfter, 2, "tranche two paid the accrued value");
+        assertGt(total, SUPPLY, "the LP ends above their supply");
+        console2.log("  90d stuck | supply:", SUPPLY, " total received:", total);
+    }
+
+    /// @notice The redeem leaf pins the share owner: a hook over another LP's shares is refused without their
+    ///         allowance and, once allowed, pays the Strategy as receiver. Owner is permission, not a free field.
+    function test_HookPermissions_OwnerFieldGatesWhoseSharesAreRedeemed() public {
+        address otherLp = makeAddr("otherLp");
+        uint256 fresh = 50_000e6;
+        deal(USDC, otherLp, fresh);
+        vm.startPrank(otherLp);
+        IERC20(USDC).approve(TOKENIZATION_SPOKE, fresh);
+        IERC4626(TOKENIZATION_SPOKE).deposit(fresh, otherLp);
+        vm.stopPrank();
+        uint256 otherShares = IERC20(TOKENIZATION_SPOKE).balanceOf(otherLp);
+
+        bytes memory overOther = abi.encodePacked(oracleId, TOKENIZATION_SPOKE, otherLp, otherShares, false);
+
+        // the leaf differs from the Strategy's own redeem leaf: the owner is pinned
+        assertTrue(
+            keccak256(ISuperHookInspector(REDEEM_HOOK).inspect(overOther))
+                != keccak256(ISuperHookInspector(REDEEM_HOOK).inspect(_redeemData(otherShares))),
+            "a different owner is a different leaf"
+        );
+        assertEq(ISuperHookInspector(REDEEM_HOOK).inspect(overOther), abi.encodePacked(TOKENIZATION_SPOKE, otherLp));
+
+        // without allowance the Strategy cannot redeem someone else's shares
+        ExecutionReturnData memory denied = _exec1(REDEEM_HOOK, overOther);
+        assertTrue(_userOpFailed(denied), "no allowance, no redeem");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(otherLp), otherShares, "the other LP's shares are intact");
+        assertEq(IERC20(USDC).balanceOf(strategy), SUPPLY, "the Strategy's USDC is unchanged");
+
+        // with allowance it works, and the receiver is the executing account, not the owner
+        vm.prank(otherLp);
+        IERC20(TOKENIZATION_SPOKE).approve(strategy, otherShares);
+        ExecutionReturnData memory allowed = _exec1(REDEEM_HOOK, overOther);
+        assertFalse(_userOpFailed(allowed), "allowance granted, redeem executes");
+        assertEq(IERC20(TOKENIZATION_SPOKE).balanceOf(otherLp), 0, "the other LP's shares were redeemed");
+        assertApproxEqAbs(IERC20(USDC).balanceOf(strategy), SUPPLY + fresh, 1, "paid to the Strategy as receiver");
+        assertEq(IERC20(USDC).balanceOf(otherLp), 0, "the owner received nothing");
     }
 
     /// @notice The oracle reports value, never liquidity. Nothing may read its NAV as withdrawable.
@@ -496,6 +724,19 @@ contract AaveV4TokenizationSpokeBaseFork is Helpers, RhinestoneModuleKit, Intern
         vm.prank(WHALE);
         IAaveV4Spoke(MAG7_SPOKE).borrow(USDC_RESERVE_ID, borrowed, WHALE);
         assertLt(IERC20(USDC).balanceOf(EQUITIES_HUB), SUPPLY, "the borrow must outrun our position");
+    }
+
+    /// @dev The whale clears its whole USDC debt, interest included, so the Hub holds the full supply again.
+    function _repayAll() internal {
+        (uint256 drawn, uint256 premium) = IAaveV4Spoke(MAG7_SPOKE).getUserDebt(USDC_RESERVE_ID, WHALE);
+        uint256 owed = drawn + premium;
+        deal(USDC, WHALE, owed * 2);
+        vm.startPrank(WHALE);
+        IERC20(USDC).approve(MAG7_SPOKE, type(uint256).max);
+        IAaveV4Spoke(MAG7_SPOKE).repay(USDC_RESERVE_ID, type(uint256).max, WHALE);
+        vm.stopPrank();
+        (drawn, premium) = IAaveV4Spoke(MAG7_SPOKE).getUserDebt(USDC_RESERVE_ID, WHALE);
+        assertEq(drawn + premium, 0, "the whale must be debt free");
     }
 
     /// @dev ApproveAndDeposit4626VaultHook: oracleId(0) vault(32) token(52) amount(72) usePrev(104)
