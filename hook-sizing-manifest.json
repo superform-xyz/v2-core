@@ -182,6 +182,11 @@
     "pipeMode": "transform"
   },
   {
+    "hookKey": "APPROVE_AND_DEPOSIT_NEST_VAULT_HOOK_KEY",
+    "mode": "replaceCalldata",
+    "pipeMode": "transform"
+  },
+  {
     "hookKey": "APPROVE_AND_FLUID_STAKE_HOOK_KEY",
     "mode": "replaceCalldata",
     "pipeMode": "transform"
@@ -984,6 +989,11 @@
     "pipeMode": "transform",
     "amountPosition": 92,
     "track": "deprecate->replaceCalldata"
+  },
+  {
+    "hookKey": "UPDATE_REDEEM_NEST_VAULT_HOOK_KEY",
+    "mode": "sizeless",
+    "pipeMode": "transform"
   },
   {
     "hookKey": "WITHDRAW_7540_VAULT_HOOK_KEY",
