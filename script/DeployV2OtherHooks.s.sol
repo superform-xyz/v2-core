@@ -160,6 +160,11 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         address approveAndSwapEverlongHook;
     }
 
+    struct NestHookAddresses {
+        address approveAndDepositNestVaultHook;
+        address updateRedeemNestVaultHook;
+    }
+
     struct SpectraExchangeHookAddresses {
         address spectraExchangeDepositHook;
         address spectraExchangeRedeemHook;
@@ -381,6 +386,19 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         _writeExportedContracts(chainId);
     }
 
+    /// @notice Nest hooks (SUP-22110): the compliance-gated deposit and the pending-redeem resize/cancel.
+    /// @dev Gated on an explicit chain allowlist (`_nestEnabled`), Arc only today. The hooks take no constructor
+    ///      arguments, so there is no venue row to gate on; the allowlist stops a targeted run, which executes on
+    ///      every configured network, from shipping them to chains without Nest.
+    function runNest(uint256 env, uint64 chainId) public broadcast(env) {
+        _setConfiguration(env, "");
+        require(_nestEnabled(chainId), "Nest hooks not gated for chain");
+        console2.log("Deploying Nest Hooks on chainId: ", chainId);
+
+        _deployNestHooks(chainId, env);
+        _writeExportedContracts(chainId);
+    }
+
     function runSpectraExchange(uint256 env, uint64 chainId) public broadcast(env) {
         _setConfiguration(env, "");
         console2.log("Deploying Spectra Exchange Hooks on chainId: ", chainId);
@@ -536,6 +554,12 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         if (_everlongConfigured(chainId)) {
             console2.log("Deploying Everlong Hooks on chainId: ", chainId);
             _deployEverlongHooks(chainId, env);
+        }
+
+        // Nest hooks — explicit chain allowlist (Arc only today); no constructor args
+        if (_nestEnabled(chainId)) {
+            console2.log("Deploying Nest Hooks on chainId: ", chainId);
+            _deployNestHooks(chainId, env);
         }
 
         // SuperVault cap-bridge hooks — self-gated on superVaultGovernors (skips until configured)
@@ -1313,6 +1337,32 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         require(hookAddresses.swapEverlongHook != address(0), "SwapEverlongHook not assigned");
         require(hookAddresses.approveAndSwapEverlongHook != address(0), "ApproveAndSwapEverlongHook not assigned");
         console2.log("All Everlong hooks deployed and validated successfully.");
+    }
+
+    /// @dev Chains where Nest vaults the hooks target are live. Arc (5042): nOPAL NestVault + ComplianceProxy V2.
+    function _nestEnabled(uint64 chainId) internal pure returns (bool) {
+        return chainId == ARC_CHAIN_ID;
+    }
+
+    /// @dev Neither hook has constructor args: the vault, compliance proxy and token all come from calldata
+    function _deployNestHooks(uint64 chainId, uint256 env) internal returns (NestHookAddresses memory hookAddresses) {
+        hookAddresses.approveAndDepositNestVaultHook = __deployContract(
+            APPROVE_AND_DEPOSIT_NEST_VAULT_HOOK_KEY,
+            chainId,
+            __getSalt(APPROVE_AND_DEPOSIT_NEST_VAULT_HOOK_KEY),
+            __getOtherHooksBytecode("ApproveAndDepositNestVaultHook", env)
+        );
+        hookAddresses.updateRedeemNestVaultHook = __deployContract(
+            UPDATE_REDEEM_NEST_VAULT_HOOK_KEY,
+            chainId,
+            __getSalt(UPDATE_REDEEM_NEST_VAULT_HOOK_KEY),
+            __getOtherHooksBytecode("UpdateRedeemNestVaultHook", env)
+        );
+        require(
+            hookAddresses.approveAndDepositNestVaultHook != address(0), "ApproveAndDepositNestVaultHook not assigned"
+        );
+        require(hookAddresses.updateRedeemNestVaultHook != address(0), "UpdateRedeemNestVaultHook not assigned");
+        console2.log("All Nest hooks deployed and validated successfully.");
     }
 
     function _deployBinanceHooks(
