@@ -179,6 +179,7 @@ const OVERRIDES: Record<string, Partial<ManifestEntry>> = {
   ClaimCancelRedeemRequest7540Hook: { mode: "sizeless" },
   CancelDepositRequestWithId7540Hook: { mode: "sizeless" },
   CancelRedeemRequestWithId7540Hook: { mode: "sizeless" },
+  UpdateRedeemNestVaultHook: { mode: "sizeless" },   // new pending total tied to expectedPendingShares
   ClaimCancelDepositRequestWithId7540Hook: { mode: "sizeless" },
   ClaimCancelRedeemRequestWithId7540Hook: { mode: "sizeless" },
   CancelRedeemHook: { mode: "sizeless" },

@@ -44,15 +44,19 @@ vocabulary:
 hooks:
 
   # ============================================================
-  # DEPOSIT (11 hooks)
+  # DEPOSIT (12 hooks)
   # ============================================================
 
-  # deposit / instant (4)
+  # deposit / instant (5)
   Deposit4626VaultHook:
     actionTypes: [{intent: deposit, stage: instant}]
     legSizing: [sized]
 
   ApproveAndDeposit4626VaultHook:
+    actionTypes: [{intent: deposit, stage: instant}]
+    legSizing: [sized]
+
+  ApproveAndDepositNestVaultHook:
     actionTypes: [{intent: deposit, stage: instant}]
     legSizing: [sized]
 
@@ -97,7 +101,7 @@ hooks:
     legSizing: []  # sizeless — cancel/claim ops with no sizable amount
 
   # ============================================================
-  # WITHDRAW (21 hooks)
+  # WITHDRAW (22 hooks)
   # ============================================================
 
   ForceRedeemMorphoVaultHook:
@@ -197,7 +201,7 @@ hooks:
     actionTypes: [{intent: withdraw, stage: fulfill}]
     legSizing: []  # sizeless — amount from cooldown state, not user-supplied
 
-  # withdraw / cancel (2)
+  # withdraw / cancel (3)
   CancelRedeemRequest7540Hook:
     actionTypes: [{intent: withdraw, stage: cancel}]
     legSizing: []  # sizeless — cancel/claim ops with no sizable amount
@@ -205,6 +209,10 @@ hooks:
   CancelRedeemRequestWithId7540Hook:
     actionTypes: [{intent: withdraw, stage: cancel}]
     legSizing: []  # sizeless — cancel/claim ops with no sizable amount
+
+  UpdateRedeemNestVaultHook:
+    actionTypes: [{intent: withdraw, stage: cancel}]
+    legSizing: []  # sizeless — new pending total is tied to expectedPendingShares, must not be resized
 
   # withdraw / claim (2)
   ClaimCancelRedeemRequest7540Hook:

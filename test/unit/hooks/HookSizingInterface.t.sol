@@ -49,6 +49,8 @@ import {
     CancelDepositRequestWithId7540Hook
 } from "../../../src/hooks/vaults/7540/CancelDepositRequestWithId7540Hook.sol";
 import { CancelRedeemRequest7540Hook } from "../../../src/hooks/vaults/7540/CancelRedeemRequest7540Hook.sol";
+import { ApproveAndDepositNestVaultHook } from "../../../src/hooks/vaults/nest/ApproveAndDepositNestVaultHook.sol";
+import { UpdateRedeemNestVaultHook } from "../../../src/hooks/vaults/nest/UpdateRedeemNestVaultHook.sol";
 import {
     CancelRedeemRequestWithId7540Hook
 } from "../../../src/hooks/vaults/7540/CancelRedeemRequestWithId7540Hook.sol";
@@ -408,6 +410,8 @@ contract HookSizingInterfaceTest is Helpers {
     MorphoHealthCheckHook morphoHealthCheck;
     ApproveAndTradeGyldBondHook approveAndTradeGyldBond;
     GyldTradeGuardHook gyldTradeGuard;
+    ApproveAndDepositNestVaultHook approveDepositNest;
+    UpdateRedeemNestVaultHook updateRedeemNest;
     AaveV4HealthCheckHook aaveV4HealthCheck;
     OfframpTokensHook offrampTokens;
     EthenaUnstakeHook ethenaUnstake;
@@ -577,6 +581,8 @@ contract HookSizingInterfaceTest is Helpers {
                 DUMMY_MORPHO, type(uint256).max, address(gyldPolicy), IGyldTradePolicy.TradeSide.BUY
             );
         gyldTradeGuard = new GyldTradeGuardHook(address(gyldOracle));
+        approveDepositNest = new ApproveAndDepositNestVaultHook();
+        updateRedeemNest = new UpdateRedeemNestVaultHook();
         aaveV4HealthCheck = new AaveV4HealthCheckHook();
         offrampTokens = new OfframpTokensHook();
         ethenaUnstake = new EthenaUnstakeHook();
@@ -613,6 +619,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(deposit4626.supportsInterface(inflowOutflowId));
         assertTrue(deposit4626.supportsInterface(outflowId));
         assertTrue(approveDeposit4626.supportsInterface(inflowOutflowId));
+        assertTrue(approveDepositNest.supportsInterface(inflowOutflowId));
         assertTrue(withdraw7540.supportsInterface(inflowOutflowId));
 
         // SHARES hooks
@@ -755,6 +762,7 @@ contract HookSizingInterfaceTest is Helpers {
     function test_AmountRoles_ASSETS_VaultDeposits() public view {
         _assertSingleMeta(deposit4626.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
         _assertSingleMeta(approveDeposit4626.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
+        _assertSingleMeta(approveDepositNest.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
         _assertSingleMeta(deposit5115.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
         _assertSingleMeta(approveDeposit5115.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
         _assertSingleMeta(deposit7540.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.ASSETS);
@@ -801,6 +809,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertEq(approveSwapBinance.amountRoles("").length, 0);
         assertEq(approveAndTradeGyldBond.amountRoles("").length, 0);
         assertEq(gyldTradeGuard.amountRoles("").length, 0);
+        assertEq(updateRedeemNest.amountRoles("").length, 0);
         assertEq(claimAssetsDETH.amountRoles("").length, 0);
         assertEq(claimWithdrawFirelight.amountRoles("").length, 0);
     }
@@ -1063,6 +1072,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertEq(approveSwapBinance.decodeAmounts("").length, 0);
         assertEq(approveAndTradeGyldBond.decodeAmounts("").length, 0);
         assertEq(gyldTradeGuard.decodeAmounts("").length, 0);
+        assertEq(updateRedeemNest.decodeAmounts("").length, 0);
     }
 
     /// @dev ClaimAssetsDETH and ClaimWithdrawFirelight are decode-only:
@@ -1278,6 +1288,7 @@ contract HookSizingInterfaceTest is Helpers {
         // ASSETS: vault deposits
         assertTrue(deposit4626.supportsInterface(iid));
         assertTrue(approveDeposit4626.supportsInterface(iid));
+        assertTrue(approveDepositNest.supportsInterface(iid));
         assertTrue(deposit5115.supportsInterface(iid));
         assertTrue(approveDeposit5115.supportsInterface(iid));
         assertTrue(deposit7540.supportsInterface(iid));
@@ -1390,6 +1401,7 @@ contract HookSizingInterfaceTest is Helpers {
         // Vault deposits (ASSETS)
         assertTrue(deposit4626.supportsInterface(oid));
         assertTrue(approveDeposit4626.supportsInterface(oid));
+        assertTrue(approveDepositNest.supportsInterface(oid));
         assertTrue(deposit5115.supportsInterface(oid));
         assertTrue(approveDeposit5115.supportsInterface(oid));
         assertTrue(deposit7540.supportsInterface(oid));
@@ -4612,6 +4624,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(circleGatewayMinter.supportsInterface(iid), "circleGatewayMinter");
         // Oracle hooks
         assertTrue(gyldTradeGuard.supportsInterface(iid), "gyldTradeGuard");
+        assertTrue(updateRedeemNest.supportsInterface(iid), "updateRedeemNest");
         assertTrue(recordPurchaseOracle.supportsInterface(iid), "recordPurchaseOracle");
         assertTrue(recordPurchaseOracleV2.supportsInterface(iid), "recordPurchaseOracleV2");
         assertTrue(recordRedemptionOracle.supportsInterface(iid), "recordRedemptionOracle");
@@ -4656,6 +4669,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertFalse(batchTransferBasic.supportsInterface(oid), "batchTransferBasic");
         assertFalse(circleGatewayMinter.supportsInterface(oid), "circleGatewayMinter");
         assertFalse(gyldTradeGuard.supportsInterface(oid), "gyldTradeGuard");
+        assertFalse(updateRedeemNest.supportsInterface(oid), "updateRedeemNest");
         assertFalse(recordPurchaseOracle.supportsInterface(oid), "recordPurchaseOracle");
         assertFalse(recordPurchaseOracleV2.supportsInterface(oid), "recordPurchaseOracleV2");
         assertFalse(recordRedemptionOracle.supportsInterface(oid), "recordRedemptionOracle");
@@ -4749,7 +4763,7 @@ contract HookSizingInterfaceTest is Helpers {
 
     /// @notice Returns every hook instantiated in this test contract.
     function _allHooks() internal view returns (ISuperHook[] memory hooks) {
-        hooks = new ISuperHook[](130);
+        hooks = new ISuperHook[](132);
         uint256 i;
         // ── Token (7) ──
         hooks[i++] = ISuperHook(address(transferERC20));
@@ -4894,8 +4908,11 @@ contract HookSizingInterfaceTest is Helpers {
         // -- Gyld (2): sizeless trade leaf + zero-execution tradability guard --
         hooks[i++] = ISuperHook(address(approveAndTradeGyldBond));
         hooks[i++] = ISuperHook(address(gyldTradeGuard));
+        // -- Nest (2): S1 compliance-proxy deposit + S2 update-redeem --
+        hooks[i++] = ISuperHook(address(approveDepositNest));
+        hooks[i++] = ISuperHook(address(updateRedeemNest));
 
-        assertEq(i, 130, "allHooks count mismatch - add new hooks here");
+        assertEq(i, 132, "allHooks count mismatch - add new hooks here");
     }
 
     /// @dev CI guardrail: every INFLOW or OUTFLOW hook MUST support both sizing interfaces.
