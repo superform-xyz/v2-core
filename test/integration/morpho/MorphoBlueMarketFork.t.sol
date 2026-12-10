@@ -64,6 +64,7 @@ contract MorphoBlueMarketFork is Test, Constants {
     function setUp() public {
         string memory rpcUrl = vm.envString("ETHEREUM_RPC_URL");
         vm.createSelectFork(rpcUrl, ETH_BLOCK);
+        if (block.timestamp < ETH_BLOCK_TIMESTAMP) vm.warp(ETH_BLOCK_TIMESTAMP); // see ETH_BLOCK_TIMESTAMP
 
         ledgerConfig = new SuperLedgerConfiguration();
 

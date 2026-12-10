@@ -34,6 +34,9 @@ contract UniV3CLPOracleForkTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     uint256 constant ETH_FORK_BLOCK = 21_929_476;
+    /// @dev ETH_FORK_BLOCK's header timestamp. CI (forge 1.4.4, --jobs 10) intermittently forks it with an earlier one,
+    ///      which underflows staleness math. `_requireEthFork` warps up to it.
+    uint256 constant ETH_FORK_BLOCK_TIMESTAMP = 1_740_560_471;
 
     // ── Uniswap V3 USDC/WETH 0.05% pool (tickSpacing = 10) ─────────────
     address constant ETH_USDC_WETH_POOL = 0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640;
@@ -114,6 +117,7 @@ contract UniV3CLPOracleForkTest is Test {
     function _requireEthFork() internal {
         if (bytes(vm.envOr("ETHEREUM_RPC_URL", string(""))).length == 0) vm.skip(true);
         vm.selectFork(ethForkId);
+        if (block.timestamp < ETH_FORK_BLOCK_TIMESTAMP) vm.warp(ETH_FORK_BLOCK_TIMESTAMP);
     }
 
     function _requireBaseFork() internal {

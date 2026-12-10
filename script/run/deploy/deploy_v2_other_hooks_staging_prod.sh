@@ -6,7 +6,7 @@
 # Description:
 #   Deploys all other-hook families (Morpho, Aave V3/V4, HyperCore, Firelight, Algebra
 #   Integral, DETH, Sponsorship, rFLR, WrappedNative, Euler, Spectra, Odos V3,
-#   FeeSplitting, Gyld, ...) via DeployV2OtherHooks.s.sol across configured networks.
+#   FeeSplitting, Gyld, Nest, ...) via DeployV2OtherHooks.s.sol across configured networks.
 #
 #   SINGLE-DISPATCH: one forge invocation per network, calling the generic run() entrypoint.
 #   Per-family chain gating lives in Solidity (_deployAllHooks) — the single source of truth.
@@ -395,6 +395,33 @@ fi
 
 echo ""
 
+echo -e "${BLUE}Checking Nest hook bytecode availability...${NC}"
+
+# SUP-22110. Gated in DeployV2OtherHooks on an explicit chain allowlist (Arc 5042 only), so a routine run
+# deploys them on Arc and skips every other chain. Targeted:
+#   TARGET_FAMILY=Nest ./script/run/deploy/deploy_v2_other_hooks_staging_prod.sh <env> deploy <account>
+NEST_HOOKS=(
+    "ApproveAndDepositNestVaultHook"
+    "UpdateRedeemNestVaultHook"
+)
+
+missing_nest=0
+for hook in "${NEST_HOOKS[@]}"; do
+    if [ -f "$OTHER_BYTECODE_PATH/${hook}.json" ]; then
+        echo -e "${GREEN}   ${hook}${NC}"
+    else
+        echo -e "${YELLOW}   ${hook} - missing from $OTHER_BYTECODE_PATH${NC}"
+        missing_nest=$((missing_nest + 1))
+    fi
+done
+
+if [ $missing_nest -gt 0 ]; then
+    echo -e "${YELLOW}${missing_nest} Nest hook(s) missing bytecode. The deploy will REVERT on Arc.${NC}"
+    echo -e "${YELLOW}   Run ./script/run/tooling/regenerate_bytecode.sh <Name> and copy to locked-bytecode/.${NC}"
+fi
+
+echo ""
+
 echo -e "${BLUE}Checking DETH hook bytecode availability...${NC}"
 
 DETH_HOOKS=(
@@ -521,7 +548,7 @@ print_separator
 
 # ── Confirmation ───────────────────────────────────────────────────────────────
 
-echo -e "${WHITE}Deploy hooks (Morpho + Aave V4 + HyperCore + Firelight + Algebra Integral + DETH + Sponsorship + rFLR + rFLR V2 + WrappedNative + Loan Hooks V2 + Euler) to all networks in $ENVIRONMENT mode '$MODE'? (y/n): ${NC}"
+echo -e "${WHITE}Deploy hooks (Morpho + Aave V4 + HyperCore + Firelight + Algebra Integral + DETH + Sponsorship + rFLR + rFLR V2 + WrappedNative + Loan Hooks V2 + Euler + Nest) to all networks in $ENVIRONMENT mode '$MODE'? (y/n): ${NC}"
 read -r proceed
 
 if [ "$proceed" != "y" ] && [ "$proceed" != "Y" ]; then

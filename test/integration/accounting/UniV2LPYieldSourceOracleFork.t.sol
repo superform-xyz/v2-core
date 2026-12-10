@@ -31,6 +31,9 @@ contract UniV2LPYieldSourceOracleFork is Test {
     //////////////////////////////////////////////////////////////*/
 
     uint256 constant FORK_BLOCK = 21_929_476;
+    /// @dev FORK_BLOCK header timestamp. CI (forge 1.4.4, --jobs 10) intermittently forks it with an earlier
+    ///      one, which underflows the oracle staleness check. setUp warps up to it.
+    uint256 constant FORK_BLOCK_TIMESTAMP = 1_740_560_471;
     uint256 constant MAX_STALENESS = 86_400; // 24h — generous for historical block
 
     // --- USDC/WETH pair (token0=USDC 6 dec, token1=WETH 18 dec) ---
@@ -64,6 +67,7 @@ contract UniV2LPYieldSourceOracleFork is Test {
 
     function setUp() public {
         vm.createSelectFork(vm.envString("ETHEREUM_RPC_URL"), FORK_BLOCK);
+        if (block.timestamp < FORK_BLOCK_TIMESTAMP) vm.warp(FORK_BLOCK_TIMESTAMP);
 
         SuperLedgerConfiguration ledgerConfig = new SuperLedgerConfiguration();
         address cfg = address(ledgerConfig);

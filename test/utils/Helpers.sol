@@ -20,6 +20,12 @@ abstract contract Helpers is Test, Constants {
     address public SUPER_BUNDLER;
     address public ACROSS_RELAYER;
 
+    /// @dev Call right after selecting an `ETH_BLOCK` fork. See `ETH_BLOCK_TIMESTAMP`: CI intermittently hands the fork
+    ///      an earlier timestamp than the block's own. Never moves time backwards.
+    function _warpToEthBlockTimestamp() internal {
+        if (block.timestamp < ETH_BLOCK_TIMESTAMP) vm.warp(ETH_BLOCK_TIMESTAMP);
+    }
+
     function deployAccounts() public {
         // deploy accounts
         TREASURY = _deployAccount(TREASURY_KEY, "TREASURY");

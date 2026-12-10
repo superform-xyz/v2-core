@@ -31,6 +31,7 @@ contract GearboxHooksE2E is Test, Constants {
 
     function setUp() public {
         vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY), ETH_BLOCK);
+        if (block.timestamp < ETH_BLOCK_TIMESTAMP) vm.warp(ETH_BLOCK_TIMESTAMP); // see ETH_BLOCK_TIMESTAMP
 
         account = address(this);
         stakeHook = new GearboxStakeHook();

@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-07T13:35:09Z",
+  "generatedAt": "2026-12-09T10:11:23Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -236,6 +236,46 @@
       "asyncLifecycle": null,
       "compatibleProtocols": [
         "erc4626"
+      ]
+    },
+    "ApproveAndDepositNestVaultHook": {
+      "name": "Approve and Deposit Nest Vault",
+      "description": "Approves and deposits assets into a Nest vault through its compliance proxy",
+      "hookType": "INFLOW",
+      "subtype": "ERC7540",
+      "actionTypes": [
+        {
+          "intent": "deposit",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [
+        "sized"
+      ],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [
+        {
+          "direction": "IN",
+          "denomination": "ASSETS"
+        }
+      ],
+      "sized": true,
+      "erc165": [
+        "ISuperHookInflowOutflow",
+        "ISuperHookOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": [
+        "nest"
       ]
     },
     "Deposit5115VaultHook": {
@@ -1585,7 +1625,8 @@
         "claimCancel": "ClaimCancelRedeemRequest7540Hook"
       },
       "compatibleProtocols": [
-        "erc7540"
+        "erc7540",
+        "nest"
       ]
     },
     "RedeemWithId7540VaultHook": {
@@ -2608,7 +2649,8 @@
         "claimCancel": "ClaimCancelRedeemRequest7540Hook"
       },
       "compatibleProtocols": [
-        "erc7540"
+        "erc7540",
+        "nest"
       ]
     },
     "RequestRedeemDETHHook": {
@@ -3278,6 +3320,43 @@
       },
       "compatibleProtocols": [
         "erc7540"
+      ]
+    },
+    "UpdateRedeemNestVaultHook": {
+      "name": "Update Redeem Nest Vault",
+      "description": "Reduces or cancels a pending redeem request on a Nest vault",
+      "hookType": "NONACCOUNTING",
+      "subtype": "CANCEL_REDEEM_REQUEST",
+      "actionTypes": [
+        {
+          "intent": "withdraw",
+          "stage": "cancel"
+        }
+      ],
+      "legSizing": [],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [],
+      "sized": false,
+      "erc165": [
+        "ISuperHookInflowOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": {
+        "request": "RequestRedeem7540VaultHook",
+        "fulfill": "Redeem7540VaultHook",
+        "cancel": "UpdateRedeemNestVaultHook",
+        "claimCancel": null
+      },
+      "compatibleProtocols": [
+        "nest"
       ]
     },
     "ClaimCancelRedeemRequest7540Hook": {

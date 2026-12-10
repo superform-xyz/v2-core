@@ -567,6 +567,10 @@ generate_constructor_args() {
         "RequestRedeemDETHHook"|"ApproveAndRequestRedeemDETHHook"|"ClaimAssetsDETHHook")
             echo "$(cast abi-encode "constructor()")"
             ;;
+        # ===== Nest (SUP-22110), Arc only today; no constructor args =====
+        "ApproveAndDepositNestVaultHook"|"UpdateRedeemNestVaultHook")
+            echo "$(cast abi-encode "constructor()")"
+            ;;
         "SwapKyberSwapHook"|"ApproveAndSwapKyberSwapHook")
             echo "$(cast abi-encode "constructor(address,address,address)" "$kyber_router" "$kyber_scale_helper" "$native_token")"
             ;;
@@ -861,6 +865,9 @@ get_contract_source() {
         "RequestRedeemDETHHook") echo "src/hooks/vaults/deth/RequestRedeemDETHHook.sol" ;;
         "ApproveAndRequestRedeemDETHHook") echo "src/hooks/vaults/deth/ApproveAndRequestRedeemDETHHook.sol" ;;
         "ClaimAssetsDETHHook") echo "src/hooks/vaults/deth/ClaimAssetsDETHHook.sol" ;;
+        # Hooks - Nest
+        "ApproveAndDepositNestVaultHook") echo "src/hooks/vaults/nest/ApproveAndDepositNestVaultHook.sol" ;;
+        "UpdateRedeemNestVaultHook") echo "src/hooks/vaults/nest/UpdateRedeemNestVaultHook.sol" ;;
 
         # Hooks - 7540 WithId variants
         "CancelDepositRequestWithId7540Hook") echo "src/hooks/vaults/7540/CancelDepositRequestWithId7540Hook.sol" ;;

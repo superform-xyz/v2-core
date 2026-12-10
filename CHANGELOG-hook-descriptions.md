@@ -1,6 +1,6 @@
 # Hook Names & Descriptions
 
-Total: **127 hooks**
+Total: **129 hooks**
 
 | Contract | Name | Description |
 |----------|------|-------------|
@@ -18,6 +18,7 @@ Total: **127 hooks**
 | ApproveAndAcrossSendFundsAndExecuteOnDstHookV2 | Approve and Across Bridge V2 | Approves and bridges tokens via Across V2 with destination execution |
 | ApproveAndCCTPSendHook | Approve and CCTP Send | Approves and bridges USDC via Circle CCTP |
 | ApproveAndDeposit4626VaultHook | Approve and Deposit ERC-4626 Vault | Approves and deposits assets into an ERC-4626 vault |
+| ApproveAndDepositNestVaultHook | Approve and Deposit Nest Vault | Approves and deposits assets into a Nest vault through its compliance proxy |
 | ApproveAndDeposit5115VaultHook | Approve and Deposit ERC-5115 Vault | Approves and deposits assets into an ERC-5115 vault |
 | ApproveAndFluidStakeHook | Approve and Fluid Stake | Approves and stakes tokens in Fluid protocol |
 | ApproveAndGearboxStakeHook | Approve and Gearbox Stake | Approves and stakes tokens in Gearbox protocol |
@@ -123,6 +124,7 @@ Total: **127 hooks**
 | SwapUniswapV4Hook | Swap Uniswap V4 | Swaps tokens via Uniswap V4 |
 | TransferHook | Transfer | Transfers tokens to a recipient |
 | TransferERC20Hook | Transfer ERC-20 | Transfers ERC-20 tokens to a recipient |
+| UpdateRedeemNestVaultHook | Update Redeem Nest Vault | Reduces or cancels a pending redeem request on a Nest vault |
 | Withdraw7540VaultHook | Withdraw ERC-7540 Vault | Withdraws assets from an ERC-7540 async vault |
 | WithdrawRFLRHook | Withdraw RFLR | Withdraws RFLR tokens from the Flare network |
 | WithdrawVestedRFLRHook | Withdraw Vested RFLR | Withdraws vested RFLR tokens from the Flare network |

@@ -18,9 +18,9 @@ compatibleProtocols:
   Deposit7540VaultHook: [erc7540]
   RequestDeposit7540VaultHook: [erc7540]
   ApproveAndRequestDeposit7540VaultHook: [erc7540]
-  Redeem7540VaultHook: [erc7540]
+  Redeem7540VaultHook: [erc7540, nest]
   RedeemWithId7540VaultHook: [erc7540]
-  RequestRedeem7540VaultHook: [erc7540]
+  RequestRedeem7540VaultHook: [erc7540, nest]
   Withdraw7540VaultHook: [erc7540]
   WithdrawWithId7540VaultHook: [erc7540]
   CancelDepositRequest7540Hook: [erc7540]
@@ -170,6 +170,9 @@ compatibleProtocols:
   # Firelight
   RedeemFirelightVaultHook: [firelight]
   ClaimWithdrawFirelightVaultHook: [firelight]
+  # Nest
+  ApproveAndDepositNestVaultHook: [nest]
+  UpdateRedeemNestVaultHook: [nest]
   # Fluid
   FluidStakeHook: [fluid]
   ApproveAndFluidStakeHook: [fluid]
@@ -270,6 +273,13 @@ asyncLifecycles:
     fulfill: EthenaUnstakeHook
     cancel: null
     claimCancel: null
+  # Nest has no cancelRedeemRequest: updateRedeem shrinks or cancels the pending request and returns the
+  # shares at once, so there is nothing to claim after a cancel
+  redeem-nest:
+    request: RequestRedeem7540VaultHook
+    fulfill: Redeem7540VaultHook
+    cancel: UpdateRedeemNestVaultHook
+    claimCancel: null
   firelight:
     request: RedeemFirelightVaultHook
     fulfill: ClaimWithdrawFirelightVaultHook
@@ -294,6 +304,8 @@ asyncLifecycleMap:
   RedeemWithId7540VaultHook: redeem-7540-with-id
   CancelRedeemRequestWithId7540Hook: redeem-7540-with-id
   ClaimCancelRedeemRequestWithId7540Hook: redeem-7540-with-id
+  # Nest (request and fulfill are the generic 7540 hooks, mapped to redeem-7540 above)
+  UpdateRedeemNestVaultHook: redeem-nest
   # DETH
   RequestRedeemDETHHook: deth
   ApproveAndRequestRedeemDETHHook: deth
@@ -319,6 +331,7 @@ amountMeta:
   # ASSETS denomination
   Deposit4626VaultHook: [{direction: IN, denomination: ASSETS}]
   ApproveAndDeposit4626VaultHook: [{direction: IN, denomination: ASSETS}]
+  ApproveAndDepositNestVaultHook: [{direction: IN, denomination: ASSETS}]
   Deposit5115VaultHook: [{direction: IN, denomination: ASSETS}]
   ApproveAndDeposit5115VaultHook: [{direction: IN, denomination: ASSETS}]
   Deposit7540VaultHook: [{direction: IN, denomination: ASSETS}]
@@ -364,6 +377,7 @@ amountMeta:
   CancelDepositRequestWithId7540Hook: []
   CancelRedeemRequest7540Hook: []
   CancelRedeemRequestWithId7540Hook: []
+  UpdateRedeemNestVaultHook: []
   ClaimCancelDepositRequest7540Hook: []
   ClaimCancelDepositRequestWithId7540Hook: []
   ClaimCancelRedeemRequest7540Hook: []
@@ -477,6 +491,7 @@ sizelessHooks:
   - CancelDepositRequestWithId7540Hook
   - CancelRedeemRequest7540Hook
   - CancelRedeemRequestWithId7540Hook
+  - UpdateRedeemNestVaultHook
   - ClaimCancelDepositRequest7540Hook
   - ClaimCancelDepositRequestWithId7540Hook
   - ClaimCancelRedeemRequest7540Hook
