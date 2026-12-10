@@ -97,6 +97,76 @@ interface INestVault {
     function asset() external view returns (address);
 }
 
+/// @dev The deployed SuperVaultStrategy on Arc, as far as these tests drive it (v2-periphery).
+interface IArcSuperVaultStrategy {
+    struct ExecuteArgs {
+        address[] hooks;
+        bytes[] hookCalldata;
+        uint256[] expectedAssetsOrSharesOut;
+        bytes32[][] globalProofs;
+        bytes32[][] strategyProofs;
+    }
+
+    error INVALID_HOOK();
+    error HOOK_VALIDATION_FAILED();
+    error MANAGER_NOT_AUTHORIZED();
+    error MINIMUM_OUTPUT_AMOUNT_ASSETS_NOT_MET();
+    error OPERATION_FAILED();
+
+    function executeHooks(ExecuteArgs calldata args) external payable;
+}
+
+/// @dev The deployed SuperVaultAggregator on Arc: vault creation, root lifecycle and the leaf check.
+interface IArcSuperVaultAggregator {
+    struct FeeConfig {
+        uint256 performanceFeeBps;
+        uint256 managementFeeBps;
+        address recipient;
+    }
+
+    struct VaultCreationParams {
+        address asset;
+        string name;
+        string symbol;
+        address mainManager;
+        address[] secondaryManagers;
+        uint256 minUpdateInterval;
+        uint256 maxStaleness;
+        FeeConfig feeConfig;
+    }
+
+    struct ValidateHookArgs {
+        address hookAddress;
+        bytes hookArgs;
+        bytes32[] globalProof;
+        bytes32[] strategyProof;
+    }
+
+    function createVault(VaultCreationParams calldata params)
+        external
+        returns (address superVault, address strategy, address escrow);
+    function proposeStrategyHooksRoot(address strategy, bytes32 newRoot) external;
+    function executeStrategyHooksRootUpdate(address strategy) external;
+    function getHooksRootUpdateTimelock() external view returns (uint256);
+    function getStrategyHooksRoot(address strategy) external view returns (bytes32);
+    function getGlobalHooksRoot() external view returns (bytes32);
+    function validateHook(address strategy, ValidateHookArgs calldata args) external view returns (bool);
+    function STRATEGY_IMPLEMENTATION() external view returns (address);
+    function proposeGlobalHooksRoot(bytes32 newRoot) external;
+    function executeGlobalHooksRootUpdate() external;
+    function setStrategyHooksRootVetoStatus(address strategy, bool vetoed) external;
+    function changeGlobalLeavesStatus(bytes32[] memory leaves, bool[] memory statuses, address strategy) external;
+    function addSecondaryManager(address strategy, address manager) external;
+    function removeSecondaryManager(address strategy, address manager) external;
+    function pauseStrategy(address strategy) external;
+    function isStrategyPaused(address strategy) external view returns (bool);
+}
+
+interface IArcSuperGovernor {
+    function isHookRegistered(address hook) external view returns (bool);
+    function getMinStaleness() external view returns (uint256);
+}
+
 /// @title NestNopalAsyncRedeemArcFork
 /// @author Superform Labs
 /// @notice The generic ERC-7540 pair against the live Nest nOPAL vault on Arc, Strategy as owner and receiver.
@@ -142,6 +212,19 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     address internal constant WITHDRAW_HOOK = 0xdd4d3e33a2231f4062E1c7df0991BaE09b069E4e;
     address internal constant CANCEL_REDEEM_HOOK = 0x60Fd46210DACA64d91b6bc6d6566238723514c8B;
 
+    // ── deployed SuperVault stack on Arc (v2-periphery script/output/prod/5042)
+    // ─────────────────────────────────────
+    address internal constant SV_AGGREGATOR = 0x10AC0b33e1C4501CF3ec1cB1AE51ebfdbd2d4698;
+    address internal constant SV_GOVERNOR = 0xB5396ef2bF8CA360cEB4166b77AFb2bed20e74d4;
+    address internal constant SV_STRATEGY_IMPL = 0x770abd170404B8ed8182c04f380E567e647b457D;
+
+    // leaf order in the SuperVault strategy root built by `_deploySuperVault`
+    uint256 internal constant LEAF_DEPOSIT = 0;
+    uint256 internal constant LEAF_APPROVE = 1;
+    uint256 internal constant LEAF_REQUEST = 2;
+    uint256 internal constant LEAF_UPDATE = 3;
+    uint256 internal constant LEAF_REDEEM = 4;
+
     bytes32 internal constant ORACLE_SALT = bytes32("ERC7540YieldSourceOracle");
     bytes32 internal constant FEE_ORACLE_SALT = bytes32("ERC7540YieldSourceOracle-fee");
     uint256 internal constant FEE_BPS = 1000; // 10% performance fee, used by the fee test only
@@ -159,6 +242,11 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
     bytes32 internal oracleId;
     ApproveAndDepositNestVaultHook internal depositHook;
     UpdateRedeemNestVaultHook internal updateRedeemHook;
+
+    // a SuperVault created on the fork through the live aggregator; set only by `_deploySuperVault`
+    address internal svStrategy;
+    address internal svManager;
+    bytes32[] internal svLeaves;
 
     function setUp() public {
         vm.createSelectFork(vm.envString("ARC_RPC_URL"), ARC_FORK_BLOCK);
@@ -1517,6 +1605,788 @@ contract NestNopalAsyncRedeemArcFork is Helpers, RhinestoneModuleKit, InternalHe
         assertApproxEqAbs(IERC20(ARC_USDC).balanceOf(strategy), DEPOSIT, 2, "the deposit back, no fee");
         assertEq(ledger.usersAccumulatorShares(strategy, NEST_VAULT), 0, "ledger shares consumed by the claim");
         assertEq(ledger.usersAccumulatorCostBasis(strategy, NEST_VAULT), 0, "and the cost basis with them");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+          SUPERVAULT STRATEGY: executeHooks UNDER REAL LEAVES
+    //////////////////////////////////////////////////////////////*/
+
+    // A SuperVault is created on the fork through Arc's live aggregator, so the strategy is a clone of the
+    // deployed implementation. Its root is proposed by its main manager and goes live after the real timelock.
+    // Leaves are built off-hook, the way a tree builder writes them, and checked by the live aggregator.
+    // The only mock on that path is `isHookRegistered` for hooks Arc's governor does not list yet.
+
+    /// @notice The five permission leaves, written off-hook, are what each hook's `inspect` hashes to, and the
+    ///         live aggregator accepts each one with its proof from the installed root.
+    function test_SuperVault_PermissionLeaves_MatchInspectAndValidate() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+
+        address[5] memory hooks =
+            [address(depositHook), APPROVE_ERC20_HOOK, REQUEST_REDEEM_HOOK, address(updateRedeemHook), REDEEM_HOOK];
+        bytes[5] memory datas = [
+            _depositData(address(0), DEPOSIT, _attestation()),
+            _approveData(SHARES),
+            _requestRedeemData(SHARES),
+            _updateRedeemData(0, SHARES),
+            _redeemData(SHARES)
+        ];
+        for (uint256 i; i < 5; ++i) {
+            bytes memory args = ISuperHookInspector(hooks[i]).inspect(datas[i]);
+            assertEq(_nestLeaf(hooks[i], args), svLeaves[i], "off-hook leaf == leaf of the hook's inspect bytes");
+            assertTrue(_svValidates(hooks[i], args, _svProof(i)), "the live aggregator accepts the leaf");
+        }
+    }
+
+    /// @notice The whole cycle through `executeHooks`, every hook under its real leaf: deposit, approve and
+    ///         request in one call, a partial fill by Nest, cancel of the rest, then the claim of the filled part.
+    function test_SuperVault_Lifecycle_DepositRequestPartialFillCancelClaim() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), minted, "the strategy's request");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), 0, "every share escrowed");
+
+        uint256 filled = (minted * 2) / 5;
+        _svFulfil(filled);
+        uint256 rest = minted - filled;
+
+        // cancel the unfilled rest; the strategy's floor is the exact count released
+        _svExec1(address(updateRedeemHook), _updateRedeemData(0, rest, filled), LEAF_UPDATE, rest);
+        _svSnap("after cancel ");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), 0, "nothing pending");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), filled, "the fill stays claimable");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), rest, "the unfilled shares are back");
+
+        // claim the filled shares; the floor is what Nest owes for them
+        uint256 owed = INestVault(NEST_VAULT).maxWithdraw(svStrategy);
+        assertGt(owed, 0, "the fill is owed");
+        _svExec1(REDEEM_HOOK, _redeemData(filled), LEAF_REDEEM, owed);
+        _svSnap("after claim  ");
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), owed, "the strategy received what was owed");
+        assertApproxEqAbs(owed, INestVault(NEST_VAULT).convertToAssets(filled), 2, "the fill at the vault rate");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), 0, "nothing left to claim");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(svStrategy), 0, "nothing owed");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), rest, "the rest stays held");
+    }
+
+    /// @notice Resize instead of cancel: after a partial fill the strategy keeps part of the rest pending, Nest
+    ///         fills that part, and one claim collects both fills.
+    function test_SuperVault_Lifecycle_PartialFillResizeFillClaim() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+
+        uint256 filled = minted / 4;
+        _svFulfil(filled);
+        uint256 rest = minted - filled;
+        uint256 keep = rest / 2;
+
+        _svExec1(address(updateRedeemHook), _updateRedeemData(keep, rest, filled), LEAF_UPDATE, rest - keep);
+        _svSnap("after resize ");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), keep, "pending shrunk to the target");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), filled, "the fill is untouched");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), rest - keep, "only the trimmed shares came back");
+
+        _svFulfil(keep);
+        uint256 owed = INestVault(NEST_VAULT).maxWithdraw(svStrategy);
+        _svExec1(REDEEM_HOOK, _redeemData(filled + keep), LEAF_REDEEM, owed);
+        _svSnap("after claim  ");
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), owed, "both fills paid in one claim");
+        assertApproxEqAbs(owed, INestVault(NEST_VAULT).convertToAssets(filled + keep), 2, "at the vault rate");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), 0, "nothing pending");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), 0, "nothing claimable");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), rest - keep, "the trimmed shares stay held");
+    }
+
+    /// @notice The strategy's output floor reads each Nest hook's out amount exactly: the measured amount
+    ///         passes, one more reverts. Checked for the deposit (shares minted) and the update (shares released).
+    function test_SuperVault_OutputFloor_IsTheHooksExactOutAmount() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+        bytes memory depositData = _depositData(address(0), DEPOSIT, _attestation());
+
+        // dry run to measure the mint, then replay with the floor at, and one above, the measured amount
+        uint256 snap = vm.snapshotState();
+        _svExec1(address(depositHook), depositData, LEAF_DEPOSIT, 0);
+        uint256 minted = IERC20(NOPAL).balanceOf(svStrategy);
+        vm.revertToState(snap);
+
+        _expectSvRevert(address(depositHook), depositData, LEAF_DEPOSIT, minted + 1);
+        _svExec1(address(depositHook), depositData, LEAF_DEPOSIT, minted);
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), minted, "the floor at the exact mint passes");
+
+        _svApproveAndRequest(minted);
+        bytes memory cancel = _updateRedeemData(0, minted);
+        _expectSvRevert(address(updateRedeemHook), cancel, LEAF_UPDATE, minted + 1);
+        _svExec1(address(updateRedeemHook), cancel, LEAF_UPDATE, minted);
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), minted, "the floor at the exact release passes");
+    }
+
+    /// @notice Request, update and redeem all inspect to the bare Nest vault, so only the hook address tells
+    ///         their leaves apart. With only the request leaf for the vault in the root, its proof does not
+    ///         authorize the update or the redeem hook, and the strategy refuses both before any call.
+    function test_SuperVault_SameInspectBytes_LeafIsBoundToTheHook() public {
+        _deploySuperVault();
+        bytes32[] memory leaves = new bytes32[](3);
+        leaves[0] = _nestLeaf(address(depositHook), _depositLeafArgs(address(0)));
+        leaves[1] = _nestLeaf(APPROVE_ERC20_HOOK, abi.encodePacked(NOPAL, NEST_VAULT));
+        leaves[2] = _nestLeaf(REQUEST_REDEEM_HOOK, abi.encodePacked(NEST_VAULT));
+        _installSvRoot(leaves);
+
+        bytes memory vaultOnly = abi.encodePacked(NEST_VAULT);
+        assertTrue(_svValidates(REQUEST_REDEEM_HOOK, vaultOnly, _svProof(2)), "control: the request leaf validates");
+        assertFalse(_svValidates(address(updateRedeemHook), vaultOnly, _svProof(2)), "same bytes, update hook");
+        assertFalse(_svValidates(REDEEM_HOOK, vaultOnly, _svProof(2)), "same bytes, redeem hook");
+
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+        _expectSvValidationFailure(address(updateRedeemHook), _updateRedeemData(0, minted), 2);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), minted, "the request is untouched");
+
+        _svFulfil(minted);
+        _expectSvValidationFailure(REDEEM_HOOK, _redeemData(minted), 2);
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), minted, "nothing claimed");
+    }
+
+    /// @notice What the leaves pin: a deposit that mints to anyone but the strategy, and an update or claim
+    ///         aimed at another vault, are refused under the root that authorizes the self-directed Nest ones.
+    function test_SuperVault_OffLeafPayloads_AreRefused() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+
+        _expectSvValidationFailure(
+            address(depositHook), _depositData(makeAddr("thirdParty"), DEPOSIT, _attestation()), LEAF_DEPOSIT
+        );
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "no USDC left the strategy");
+
+        address otherVault = makeAddr("otherVault");
+        _expectSvValidationFailure(
+            address(updateRedeemHook),
+            abi.encodePacked(bytes32(0), otherVault, uint256(0), SHARES, uint256(0)),
+            LEAF_UPDATE
+        );
+        _expectSvValidationFailure(REDEEM_HOOK, abi.encodePacked(oracleId, otherVault, SHARES, false), LEAF_REDEEM);
+    }
+
+    /// @notice Only a manager may run hooks: the same authorized call from anyone else is refused.
+    function test_SuperVault_NonManager_IsRefused() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+
+        IArcSuperVaultStrategy.ExecuteArgs memory args =
+            _svArgs1(address(depositHook), _depositData(address(0), DEPOSIT, _attestation()), LEAF_DEPOSIT, 0);
+        vm.prank(makeAddr("notAManager"));
+        vm.expectRevert(IArcSuperVaultStrategy.MANAGER_NOT_AUTHORIZED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "nothing moved");
+    }
+
+    /// @notice A rollout gap, pinned: Arc's governor lists the deployed request and redeem hooks but not the
+    ///         deployed `ApproveERC20Hook`. Nest pulls the shares with `transferFrom`, so without that
+    ///         registration a SuperVault on Arc cannot request a redemption at all, leaf or no leaf.
+    function test_SuperVault_DeployedApproveHook_IsNotRegisteredOnArc() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+
+        vm.clearMockedCalls(); // back to the governor's real answers
+        assertFalse(IArcSuperGovernor(SV_GOVERNOR).isHookRegistered(APPROVE_ERC20_HOOK), "approve hook unregistered");
+        assertTrue(IArcSuperGovernor(SV_GOVERNOR).isHookRegistered(REQUEST_REDEEM_HOOK), "request hook registered");
+
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svApproveAndRequestArgs(minted);
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.INVALID_HOOK.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), 0, "no request");
+    }
+
+    /// @notice Cancel and re-request in one `executeHooks` call: the strategy passes the update hook as
+    ///         `prevHook`, so approve and request are sized by the shares the cancel released.
+    function test_SuperVault_ChainedCancelThenReRequest_OneCall() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+
+        address[] memory hooks = new address[](3);
+        hooks[0] = address(updateRedeemHook);
+        hooks[1] = APPROVE_ERC20_HOOK;
+        hooks[2] = REQUEST_REDEEM_HOOK;
+        bytes[] memory datas = new bytes[](3);
+        datas[0] = _updateRedeemData(0, minted);
+        datas[1] = abi.encodePacked(bytes32(0), bytes20(0), NOPAL, NEST_VAULT, uint256(0), true);
+        datas[2] = abi.encodePacked(bytes32(0), NEST_VAULT, uint256(0), true);
+        uint256[] memory idx = new uint256[](3);
+        idx[0] = LEAF_UPDATE;
+        idx[1] = LEAF_APPROVE;
+        idx[2] = LEAF_REQUEST;
+        uint256[] memory minOut = new uint256[](3);
+        minOut[0] = minted;
+
+        // the re-request is for exactly the released shares
+        vm.expectCall(NOPAL, abi.encodeCall(IERC20.approve, (NEST_VAULT, minted)));
+        vm.expectCall(NEST_VAULT, abi.encodeCall(INestVault.requestRedeem, (minted, svStrategy, svStrategy)));
+        _svExecN(hooks, datas, idx, minOut);
+        _svSnap("after chain  ");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), minted, "the request is back at full size");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), 0, "every released share went straight back in");
+        assertEq(IERC20(NOPAL).allowance(svStrategy, NEST_VAULT), 0, "the approval was consumed exactly");
+    }
+
+    /// @notice Claim then deposit in one `executeHooks` call: the deposit hook, amount zero on the wire, takes
+    ///         exactly the claim's USDC proceeds from the redeem hook through `prevHook`.
+    function test_SuperVault_ChainedClaimThenDeposit_OneCall() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+        _svFulfil(minted);
+        uint256 proceeds = INestVault(NEST_VAULT).maxWithdraw(svStrategy);
+        _acceptAttestation();
+        bytes memory blob = _attestation();
+
+        address[] memory hooks = new address[](2);
+        hooks[0] = REDEEM_HOOK;
+        hooks[1] = address(depositHook);
+        bytes[] memory datas = new bytes[](2);
+        datas[0] = _redeemData(minted);
+        datas[1] = _depositDataFor(oracleId, address(0), 0, true, blob);
+        uint256[] memory idx = new uint256[](2);
+        idx[0] = LEAF_REDEEM;
+        idx[1] = LEAF_DEPOSIT;
+        uint256[] memory minOut = new uint256[](2);
+        minOut[0] = proceeds;
+        minOut[1] = 1;
+
+        vm.expectCall(
+            NEST_COMPLIANCE_PROXY,
+            abi.encodeCall(INestComplianceProxy.deposit, (ARC_USDC, proceeds, svStrategy, NEST_VAULT, blob)),
+            1
+        );
+        _svExecN(hooks, datas, idx, minOut);
+        _svSnap("after chain  ");
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), 0, "every claimed USDC was redeposited");
+        assertApproxEqAbs(IERC20(NOPAL).balanceOf(svStrategy), minted, 2, "back to the same position, no fee");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), 0, "nothing left to claim");
+    }
+
+    /// @notice A batch is all or nothing: a valid deposit followed by an update off the leaves reverts as a
+    ///         whole, and the deposit that ran first is undone.
+    function test_SuperVault_Batch_LaterOffLeafHookUndoesTheEarlierDeposit() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+
+        address[] memory hooks = new address[](2);
+        hooks[0] = address(depositHook);
+        hooks[1] = address(updateRedeemHook);
+        bytes[] memory datas = new bytes[](2);
+        datas[0] = _depositData(address(0), DEPOSIT, _attestation());
+        datas[1] = abi.encodePacked(bytes32(0), makeAddr("otherVault"), uint256(0), SHARES, uint256(0));
+        uint256[] memory idx = new uint256[](2);
+        idx[0] = LEAF_DEPOSIT;
+        idx[1] = LEAF_UPDATE;
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs(hooks, datas, idx, new uint256[](2));
+
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.HOOK_VALIDATION_FAILED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "the deposit was rolled back");
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), 0, "no shares minted");
+    }
+
+    /// @notice Failures of an authorized hook revert the whole call with no state change. The update hook's
+    ///         fill guard runs in `build`, which the strategy calls directly, so its own error reaches the
+    ///         manager. A failure inside an execution, here the live registry refusing a deposit, surfaces as
+    ///         the strategy's `OPERATION_FAILED`.
+    function test_SuperVault_HookGuardFailures_RevertTheCall() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+        uint256 filled = minted / 2;
+        _svFulfil(filled);
+        uint256 pending = minted - filled;
+
+        // a resize sized before the fill: expects the whole request pending and nothing claimable
+        IArcSuperVaultStrategy.ExecuteArgs memory args =
+            _svArgs1(address(updateRedeemHook), _updateRedeemData(minted / 4, minted, 0), LEAF_UPDATE, 0);
+        vm.prank(svManager);
+        vm.expectRevert(
+            abi.encodeWithSelector(UpdateRedeemNestVaultHook.PENDING_REDEEM_MISMATCH.selector, pending, minted)
+        );
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+
+        // right pending, but the claimable it was sized against is stale
+        args = _svArgs1(address(updateRedeemHook), _updateRedeemData(pending / 2, pending, 0), LEAF_UPDATE, 0);
+        vm.prank(svManager);
+        vm.expectRevert(abi.encodeWithSelector(UpdateRedeemNestVaultHook.CLAIMABLE_REDEEM_MISMATCH.selector, filled, 0));
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), pending, "pending untouched");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), filled, "claimable untouched");
+
+        // no stub: the live registry rejects the filler signature inside the proxy call
+        vm.clearMockedCalls();
+        _deploySuperVaultMocksOnly();
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        args = _svArgs1(address(depositHook), _depositData(address(0), DEPOSIT, _attestation()), LEAF_DEPOSIT, 0);
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.OPERATION_FAILED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "no USDC left the strategy");
+        assertEq(IERC20(ARC_USDC).allowance(svStrategy, NEST_COMPLIANCE_PROXY), 0, "no allowance left behind");
+    }
+
+    /// @notice A proposed root authorizes nothing until its timelock passes and it is executed.
+    function test_SuperVault_ProposedRoot_AuthorizesOnlyAfterTheTimelock() public {
+        _deploySuperVault();
+        bytes32[] memory leaves = _nestPermissionLeaves();
+        _setSvLeaves(leaves);
+        IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
+        vm.prank(svManager);
+        agg.proposeStrategyHooksRoot(svStrategy, _merkleRoot(leaves));
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+        bytes memory data = _depositData(address(0), DEPOSIT, _attestation());
+
+        _expectSvValidationFailure(address(depositHook), data, LEAF_DEPOSIT);
+
+        vm.warp(block.timestamp + agg.getHooksRootUpdateTimelock() + 1);
+        _expectSvValidationFailure(address(depositHook), data, LEAF_DEPOSIT); // ready, but not executed
+        agg.executeStrategyHooksRootUpdate(svStrategy);
+
+        _svExec1(address(depositHook), data, LEAF_DEPOSIT, 1);
+        assertGt(IERC20(NOPAL).balanceOf(svStrategy), 0, "authorized once the root is live");
+    }
+
+    /// @notice A governor veto of the strategy root stops every Nest hook; lifting it restores them.
+    function test_SuperVault_VetoedStrategyRoot_BlocksTheNestHooks() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+        _svApproveAndRequest(minted);
+
+        vm.prank(SV_GOVERNOR);
+        IArcSuperVaultAggregator(SV_AGGREGATOR).setStrategyHooksRootVetoStatus(svStrategy, true);
+        bytes memory cancel = _updateRedeemData(0, minted);
+        _expectSvValidationFailure(address(updateRedeemHook), cancel, LEAF_UPDATE);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), minted, "vetoed: nothing changed");
+
+        vm.prank(SV_GOVERNOR);
+        IArcSuperVaultAggregator(SV_AGGREGATOR).setStrategyHooksRootVetoStatus(svStrategy, false);
+        _svExec1(address(updateRedeemHook), cancel, LEAF_UPDATE, minted);
+        assertEq(IERC20(NOPAL).balanceOf(svStrategy), minted, "veto lifted: the cancel goes through");
+    }
+
+    /// @notice The same leaves work from the governor's global root, with no strategy root at all, and the
+    ///         strategy's main manager can ban one global leaf for its own strategy without touching the others.
+    function test_SuperVault_GlobalRoot_AuthorizesAndAManagerBanIsPerLeaf() public {
+        _deploySuperVault();
+        bytes32[] memory leaves = _nestPermissionLeaves();
+        _setSvLeaves(leaves);
+        IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
+        vm.prank(SV_GOVERNOR);
+        agg.proposeGlobalHooksRoot(_merkleRoot(leaves));
+        vm.warp(block.timestamp + agg.getHooksRootUpdateTimelock() + 1);
+        agg.executeGlobalHooksRootUpdate();
+        assertEq(agg.getStrategyHooksRoot(svStrategy), bytes32(0), "no strategy root: the global root decides");
+
+        // deposit, approve and request under global proofs
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+        _svExecGlobal1(address(depositHook), _depositData(address(0), DEPOSIT, _attestation()), LEAF_DEPOSIT);
+        uint256 minted = IERC20(NOPAL).balanceOf(svStrategy);
+        assertGt(minted, 0, "deposited under the global root");
+        _svExecGlobal1(APPROVE_ERC20_HOOK, _approveData(minted), LEAF_APPROVE);
+        _svExecGlobal1(REQUEST_REDEEM_HOOK, _requestRedeemData(minted), LEAF_REQUEST);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy), minted, "requested under the global root");
+
+        // the manager bans only the update leaf
+        bytes32[] memory banned = new bytes32[](1);
+        banned[0] = leaves[LEAF_UPDATE];
+        bool[] memory statuses = new bool[](1);
+        statuses[0] = true;
+        vm.prank(svManager);
+        agg.changeGlobalLeavesStatus(banned, statuses, svStrategy);
+
+        IArcSuperVaultStrategy.ExecuteArgs memory args =
+            _svArgsGlobal1(address(updateRedeemHook), _updateRedeemData(0, minted), LEAF_UPDATE);
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.HOOK_VALIDATION_FAILED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+
+        // the other global leaves still authorize
+        _svFulfil(minted);
+        _svExecGlobal1(REDEEM_HOOK, _redeemData(minted), LEAF_REDEEM);
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy), 0, "claim still authorized");
+        assertGt(IERC20(ARC_USDC).balanceOf(svStrategy), 0, "and paid");
+    }
+
+    /// @notice A secondary manager runs the Nest hooks like the main one; once removed, it is refused.
+    function test_SuperVault_SecondaryManager_CanRunHooksUntilRemoved() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        address secondary = makeAddr("svSecondary");
+        vm.prank(svManager);
+        IArcSuperVaultAggregator(SV_AGGREGATOR).addSecondaryManager(svStrategy, secondary);
+
+        deal(ARC_USDC, svStrategy, 2 * DEPOSIT);
+        _acceptAttestation();
+        bytes memory data = _depositData(address(0), DEPOSIT, _attestation());
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs1(address(depositHook), data, LEAF_DEPOSIT, 1);
+        vm.prank(secondary);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "the secondary manager deposited");
+
+        vm.prank(svManager);
+        IArcSuperVaultAggregator(SV_AGGREGATOR).removeSecondaryManager(svStrategy, secondary);
+        vm.prank(secondary);
+        vm.expectRevert(IArcSuperVaultStrategy.MANAGER_NOT_AUTHORIZED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "removed: nothing moved");
+    }
+
+    /// @notice Proofs are checked against the leaf: the deposit refuses another leaf's proof and a proof with
+    ///         a flipped sibling, and an empty proof fails on a multi-leaf root.
+    function test_SuperVault_WrongProofs_AreRefused() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        deal(ARC_USDC, svStrategy, DEPOSIT);
+        _acceptAttestation();
+        bytes memory data = _depositData(address(0), DEPOSIT, _attestation());
+        bytes memory args = depositHook.inspect(data);
+
+        assertTrue(_svValidates(address(depositHook), args, _svProof(LEAF_DEPOSIT)), "control: its own proof");
+        assertFalse(_svValidates(address(depositHook), args, _svProof(LEAF_UPDATE)), "another leaf's proof");
+        bytes32[] memory flipped = _svProof(LEAF_DEPOSIT);
+        flipped[0] = bytes32(uint256(flipped[0]) ^ 1);
+        assertFalse(_svValidates(address(depositHook), args, flipped), "a flipped sibling");
+        assertFalse(_svValidates(address(depositHook), args, new bytes32[](0)), "an empty proof");
+
+        _expectSvValidationFailure(address(depositHook), data, LEAF_UPDATE);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), DEPOSIT, "nothing moved");
+    }
+
+    /// @notice Pinned behaviour of the deployed strategy: pausing it through the aggregator does not stop
+    ///         `executeHooks`, so a manager can still unwind a Nest position while the vault is paused.
+    function test_SuperVault_PausedStrategy_StillRunsTheNestExit() public {
+        _deploySuperVault();
+        _installSvRoot(_nestPermissionLeaves());
+        uint256 minted = _svDeposit(DEPOSIT);
+
+        vm.prank(svManager);
+        IArcSuperVaultAggregator(SV_AGGREGATOR).pauseStrategy(svStrategy);
+        assertTrue(IArcSuperVaultAggregator(SV_AGGREGATOR).isStrategyPaused(svStrategy), "paused");
+
+        _svApproveAndRequest(minted);
+        _svFulfil(minted);
+        uint256 owed = INestVault(NEST_VAULT).maxWithdraw(svStrategy);
+        _svExec1(REDEEM_HOOK, _redeemData(minted), LEAF_REDEEM, owed);
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), owed, "exited while paused");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                         SUPERVAULT HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev A SuperVault on Arc USDC from the live aggregator. The deployed request and redeem hooks are on the
+    ///      governor's list already; the approve hook and the two new Nest hooks are listed by mock.
+    function _deploySuperVault() internal {
+        IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
+        IArcSuperGovernor gov = IArcSuperGovernor(SV_GOVERNOR);
+        assertEq(agg.STRATEGY_IMPLEMENTATION(), SV_STRATEGY_IMPL, "fixture drift: strategy implementation");
+        assertEq(agg.getGlobalHooksRoot(), bytes32(0), "fixture: no global root, the strategy root alone decides");
+        assertTrue(gov.isHookRegistered(REQUEST_REDEEM_HOOK), "deployed request hook is registered on Arc");
+        assertTrue(gov.isHookRegistered(REDEEM_HOOK), "deployed redeem hook is registered on Arc");
+
+        svManager = makeAddr("svManager");
+        (, svStrategy,) = agg.createVault(
+            IArcSuperVaultAggregator.VaultCreationParams({
+                asset: ARC_USDC,
+                name: "Nest nOPAL SuperVault",
+                symbol: "svNOPAL",
+                mainManager: svManager,
+                secondaryManagers: new address[](0),
+                minUpdateInterval: 0,
+                maxStaleness: gov.getMinStaleness() * 100,
+                feeConfig: IArcSuperVaultAggregator.FeeConfig({
+                    performanceFeeBps: 0, managementFeeBps: 0, recipient: makeAddr("svFeeRecipient")
+                })
+            })
+        );
+        assertGt(svStrategy.code.length, 0, "strategy clone deployed");
+        _deploySuperVaultMocksOnly();
+    }
+
+    /// @dev Lists the hooks Arc's governor does not list yet: the deployed approve hook and the two Nest hooks.
+    function _deploySuperVaultMocksOnly() internal {
+        vm.mockCall(
+            SV_GOVERNOR, abi.encodeCall(IArcSuperGovernor.isHookRegistered, (APPROVE_ERC20_HOOK)), abi.encode(true)
+        );
+        vm.mockCall(
+            SV_GOVERNOR, abi.encodeCall(IArcSuperGovernor.isHookRegistered, (address(depositHook))), abi.encode(true)
+        );
+        vm.mockCall(
+            SV_GOVERNOR,
+            abi.encodeCall(IArcSuperGovernor.isHookRegistered, (address(updateRedeemHook))),
+            abi.encode(true)
+        );
+    }
+
+    /// @dev Real root lifecycle: proposed by the main manager, executed after the aggregator's timelock.
+    function _installSvRoot(bytes32[] memory leaves) internal {
+        _setSvLeaves(leaves);
+        IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
+        bytes32 root = _merkleRoot(leaves);
+        vm.prank(svManager);
+        agg.proposeStrategyHooksRoot(svStrategy, root);
+        vm.warp(block.timestamp + agg.getHooksRootUpdateTimelock() + 1);
+        agg.executeStrategyHooksRootUpdate(svStrategy);
+        assertEq(agg.getStrategyHooksRoot(svStrategy), root, "strategy root installed");
+    }
+
+    /// @dev The leaf set `_svProof` builds proofs from, whichever root (strategy or global) carries it.
+    function _setSvLeaves(bytes32[] memory leaves) internal {
+        delete svLeaves;
+        for (uint256 i; i < leaves.length; ++i) {
+            svLeaves.push(leaves[i]);
+        }
+    }
+
+    /// @dev The leaves a tree builder writes for a SuperVault running the Nest cycle on itself, in `LEAF_*` order.
+    function _nestPermissionLeaves() internal view returns (bytes32[] memory leaves) {
+        leaves = new bytes32[](5);
+        leaves[LEAF_DEPOSIT] = _nestLeaf(address(depositHook), _depositLeafArgs(address(0)));
+        leaves[LEAF_APPROVE] = _nestLeaf(APPROVE_ERC20_HOOK, abi.encodePacked(NOPAL, NEST_VAULT));
+        leaves[LEAF_REQUEST] = _nestLeaf(REQUEST_REDEEM_HOOK, abi.encodePacked(NEST_VAULT));
+        leaves[LEAF_UPDATE] = _nestLeaf(address(updateRedeemHook), abi.encodePacked(NEST_VAULT));
+        leaves[LEAF_REDEEM] = _nestLeaf(REDEEM_HOOK, abi.encodePacked(NEST_VAULT));
+    }
+
+    /// @dev Deposit leaf args: vault, compliance proxy, token, recipient. Amount and attestation are excluded.
+    function _depositLeafArgs(address recipient) internal pure returns (bytes memory) {
+        return abi.encodePacked(NEST_VAULT, NEST_COMPLIANCE_PROXY, ARC_USDC, recipient);
+    }
+
+    /// @dev == SuperVaultAggregator._createLeaf
+    function _nestLeaf(address hook, bytes memory args) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(hook, args))));
+    }
+
+    /// @dev Root of a sorted-pair tree (OpenZeppelin `MerkleProof`); an odd node is carried up unhashed.
+    function _merkleRoot(bytes32[] memory leaves) internal pure returns (bytes32) {
+        bytes32[] memory layer = leaves;
+        while (layer.length > 1) {
+            layer = _nextLayer(layer);
+        }
+        return layer[0];
+    }
+
+    function _nextLayer(bytes32[] memory layer) internal pure returns (bytes32[] memory next) {
+        next = new bytes32[]((layer.length + 1) / 2);
+        for (uint256 i; i < next.length; ++i) {
+            uint256 l = 2 * i;
+            if (l + 1 < layer.length) {
+                (bytes32 a, bytes32 b) = layer[l] < layer[l + 1] ? (layer[l], layer[l + 1]) : (layer[l + 1], layer[l]);
+                next[i] = keccak256(abi.encodePacked(a, b));
+            } else {
+                next[i] = layer[l];
+            }
+        }
+    }
+
+    /// @dev Proof for `svLeaves[index]` against the installed root.
+    function _svProof(uint256 index) internal view returns (bytes32[] memory proof) {
+        bytes32[] memory layer = svLeaves;
+        bytes32[] memory buf = new bytes32[](16);
+        uint256 n;
+        while (layer.length > 1) {
+            uint256 sibling = index ^ 1;
+            if (sibling < layer.length) buf[n++] = layer[sibling];
+            layer = _nextLayer(layer);
+            index /= 2;
+        }
+        proof = new bytes32[](n);
+        for (uint256 i; i < n; ++i) {
+            proof[i] = buf[i];
+        }
+    }
+
+    function _svValidates(address hook, bytes memory args, bytes32[] memory proof) internal view returns (bool) {
+        return IArcSuperVaultAggregator(SV_AGGREGATOR)
+            .validateHook(
+                svStrategy,
+                IArcSuperVaultAggregator.ValidateHookArgs({
+                    hookAddress: hook, hookArgs: args, globalProof: new bytes32[](0), strategyProof: proof
+                })
+            );
+    }
+
+    function _svArgs(
+        address[] memory hooks,
+        bytes[] memory datas,
+        uint256[] memory leafIndex,
+        uint256[] memory minOut
+    )
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory args)
+    {
+        args.hooks = hooks;
+        args.hookCalldata = datas;
+        args.expectedAssetsOrSharesOut = minOut;
+        args.globalProofs = new bytes32[][](hooks.length);
+        args.strategyProofs = new bytes32[][](hooks.length);
+        for (uint256 i; i < hooks.length; ++i) {
+            args.globalProofs[i] = new bytes32[](0);
+            args.strategyProofs[i] = _svProof(leafIndex[i]);
+        }
+    }
+
+    function _svArgs1(
+        address hook,
+        bytes memory data,
+        uint256 leafIndex,
+        uint256 minOut
+    )
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory)
+    {
+        address[] memory hooks = new address[](1);
+        hooks[0] = hook;
+        bytes[] memory datas = new bytes[](1);
+        datas[0] = data;
+        uint256[] memory idx = new uint256[](1);
+        idx[0] = leafIndex;
+        uint256[] memory out = new uint256[](1);
+        out[0] = minOut;
+        return _svArgs(hooks, datas, idx, out);
+    }
+
+    function _svExec1(address hook, bytes memory data, uint256 leafIndex, uint256 minOut) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs1(hook, data, leafIndex, minOut);
+        console2.log("  strategy executes:", _hookName(hook));
+        vm.prank(svManager);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+    }
+
+    function _svExecN(
+        address[] memory hooks,
+        bytes[] memory datas,
+        uint256[] memory leafIndex,
+        uint256[] memory minOut
+    )
+        internal
+    {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs(hooks, datas, leafIndex, minOut);
+        vm.prank(svManager);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+    }
+
+    /// @dev One hook proven against the global root; the strategy proof is empty.
+    function _svArgsGlobal1(
+        address hook,
+        bytes memory data,
+        uint256 leafIndex
+    )
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory args)
+    {
+        args = _svArgs1(hook, data, leafIndex, 0);
+        args.globalProofs[0] = args.strategyProofs[0];
+        args.strategyProofs[0] = new bytes32[](0);
+    }
+
+    function _svExecGlobal1(address hook, bytes memory data, uint256 leafIndex) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgsGlobal1(hook, data, leafIndex);
+        console2.log("  strategy executes (global root):", _hookName(hook));
+        vm.prank(svManager);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+    }
+
+    /// @dev Approve the vault for the shares, then request, in one `executeHooks` call.
+    function _svApproveAndRequestArgs(uint256 shares)
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory)
+    {
+        address[] memory hooks = new address[](2);
+        hooks[0] = APPROVE_ERC20_HOOK;
+        hooks[1] = REQUEST_REDEEM_HOOK;
+        bytes[] memory datas = new bytes[](2);
+        datas[0] = _approveData(shares);
+        datas[1] = _requestRedeemData(shares);
+        uint256[] memory idx = new uint256[](2);
+        idx[0] = LEAF_APPROVE;
+        idx[1] = LEAF_REQUEST;
+        return _svArgs(hooks, datas, idx, new uint256[](2));
+    }
+
+    function _svApproveAndRequest(uint256 shares) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svApproveAndRequestArgs(shares);
+        console2.log("  strategy executes: ApproveERC20Hook + RequestRedeem7540VaultHook, shares", shares);
+        vm.prank(svManager);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+        _svSnap("after request");
+    }
+
+    /// @dev Funds the strategy with USDC and deposits it through the compliance proxy. Returns the shares minted.
+    function _svDeposit(uint256 amount) internal returns (uint256 minted) {
+        deal(ARC_USDC, svStrategy, amount);
+        _acceptAttestation();
+        uint256 before = IERC20(NOPAL).balanceOf(svStrategy);
+        _svExec1(address(depositHook), _depositData(address(0), amount, _attestation()), LEAF_DEPOSIT, 1);
+        minted = IERC20(NOPAL).balanceOf(svStrategy) - before;
+        _svSnap("after deposit");
+        assertGt(minted, 0, "nOPAL minted to the strategy");
+        assertEq(IERC20(ARC_USDC).balanceOf(svStrategy), 0, "the USDC left the strategy");
+        assertEq(IERC20(ARC_USDC).allowance(svStrategy, NEST_COMPLIANCE_PROXY), 0, "no allowance left behind");
+    }
+
+    function _svFulfil(uint256 shares) internal {
+        console2.log("  Nest fulfils shares:", shares);
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(svStrategy, shares);
+        _svSnap("after fulfil ");
+    }
+
+    /// @dev Arms a revert for the next call: the leaf check fails, before any hook call.
+    function _expectSvValidationFailure(address hook, bytes memory data, uint256 leafIndex) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs1(hook, data, leafIndex, 0);
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.HOOK_VALIDATION_FAILED.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+    }
+
+    /// @dev Runs the call with `minOut` and requires the strategy's output-floor revert.
+    function _expectSvRevert(address hook, bytes memory data, uint256 leafIndex, uint256 minOut) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory args = _svArgs1(hook, data, leafIndex, minOut);
+        vm.prank(svManager);
+        vm.expectRevert(IArcSuperVaultStrategy.MINIMUM_OUTPUT_AMOUNT_ASSETS_NOT_MET.selector);
+        IArcSuperVaultStrategy(svStrategy).executeHooks(args);
+    }
+
+    function _svSnap(string memory tag) internal view {
+        console2.log(
+            string.concat("  ", tag, " | sv nOPAL / pending / claimable:"),
+            IERC20(NOPAL).balanceOf(svStrategy),
+            INestVault(NEST_VAULT).pendingRedeemRequest(0, svStrategy),
+            INestVault(NEST_VAULT).claimableRedeemRequest(0, svStrategy)
+        );
     }
 
     /*//////////////////////////////////////////////////////////////
