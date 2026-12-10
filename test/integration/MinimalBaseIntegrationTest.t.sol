@@ -52,6 +52,7 @@ abstract contract MinimalBaseIntegrationTest is Helpers, RhinestoneModuleKit, In
         blockNumber != 0
             ? vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY), blockNumber)
             : vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY));
+        if (blockNumber == ETH_BLOCK) _warpToEthBlockTimestamp();
 
         underlyingEth_USDC = CHAIN_1_USDC;
         yieldSourceAddressEth = CHAIN_1_MORPHO_VAULT;

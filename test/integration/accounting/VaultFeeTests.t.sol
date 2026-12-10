@@ -80,6 +80,7 @@ contract VaultFeeTests is BaseTest {
     function setUp() public override {
         super.setUp();
         vm.selectFork(FORKS[ETH]);
+        _warpToEthBlockTimestamp();
 
         instanceOnEth = accountInstances[ETH];
         accountEth = instanceOnEth.account;

@@ -50,6 +50,7 @@ contract FeeConfigChangeTests is BaseTest {
     function setUp() public override {
         super.setUp();
         vm.selectFork(FORKS[ETH]);
+        _warpToEthBlockTimestamp();
 
         accountEth = accountInstances[ETH].account;
         instanceOnEth = accountInstances[ETH];

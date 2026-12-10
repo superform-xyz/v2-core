@@ -42,6 +42,11 @@ abstract contract Constants {
     uint64 public constant BNB = 56;
 
     uint256 public constant ETH_BLOCK = 21_929_476;
+    /// @dev Header timestamp of `ETH_BLOCK`. CI (forge 1.4.4, `--jobs 10`) intermittently forks `ETH_BLOCK` with an
+    ///      earlier `block.timestamp` than the block's own, which underflows `block.timestamp - lastUpdate` style
+    ///      reads (Chainlink, Morpho, Aave). Suites forking `ETH_BLOCK` warp up to this value; see
+    ///      `MorphoBlueMarketFork` for the same guard on its Base fork.
+    uint256 public constant ETH_BLOCK_TIMESTAMP = 1_740_560_471;
     /// @dev Pin for suites that exercise the LIVE SuperUSDC strategy / aggregator (deployed after ETH_BLOCK)
     uint256 public constant ETH_BLOCK_SUPERVAULT = 26_000_000;
     uint256 public constant OP_BLOCK = 132_481_010;

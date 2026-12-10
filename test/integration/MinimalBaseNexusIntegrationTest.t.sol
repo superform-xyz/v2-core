@@ -56,6 +56,7 @@ abstract contract MinimalBaseNexusIntegrationTest is Helpers, MerkleTreeHelper, 
         blockNumber != 0
             ? vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY), blockNumber)
             : vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY));
+        if (blockNumber == ETH_BLOCK) _warpToEthBlockTimestamp();
 
         (signer, signerPrvKey) = makeAddrAndKey("signer");
 

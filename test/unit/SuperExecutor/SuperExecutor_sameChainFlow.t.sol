@@ -103,6 +103,7 @@ contract SuperExecutor_sameChainFlow is
 
     function setUp() public {
         vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY), ETH_BLOCK);
+        _warpToEthBlockTimestamp();
         underlying = CHAIN_1_USDC;
         ledgerConfig = address(new SuperLedgerConfiguration());
 
