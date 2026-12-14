@@ -60,20 +60,31 @@ interface IArcGovernorRegistry {
 /// @author Superform Labs
 /// @notice Pilot smoke test: a SuperVault Strategy runs the Nest nOPAL cycle on an Arc fork at the chain head,
 ///         with a REAL attestation fetched from Nest's compliance API for the Strategy's address.
-/// @dev Nothing on the permission path is mocked:
-///      - request / redeem are the deployed hooks the live governor already lists;
-///      - the Nest hooks and the Morpho V2 hooks are deployed through `DeployV2OtherHooks` itself (prod salts,
-///        locked bytecode, CREATE2 factory), so they sit at their prod addresses;
-///      - those hooks and the manifest's ApproveERC20Hook (0x17Dd) are registered through the live governor's
-///        `registerHook`, sent from the address that holds `GOVERNOR_ROLE` on Arc (the pending governance
-///        step, replayed);
-///      - the Strategy root goes through the live aggregator's propose / timelock / execute;
-///      - the Predicate registry validates Nest's attestation itself (no `validateAttestation` stub).
-/// @dev Two fork-only substitutions remain, and neither touches permissions or compliance:
-///      - Arc USDC is a facade over the native balance whose transfer hits a precompile revm lacks, so a
-///        plain ERC-20 is etched over it;
-///      - Nest's fulfilment is pranked from the Safe Nest's RolesAuthority approves.
-/// @dev Opt-in: it forks the live head and calls Nest's API, so it only runs with `NEST_LIVE_SMOKE=1`.
+/// @dev LIVE ON ARC (exercised as deployed, nothing stubbed):
+///      - Nest's nOPAL vault, its compliance proxy and the Predicate registry. The registry validates a REAL
+///        attestation fetched from Nest's compliance API for the Strategy's address (no `validateAttestation`
+///        stub);
+///      - Morpho Blue and the cirBTC/USDC market (oracle, IRM, LLTV as listed);
+///      - the SuperVaultAggregator and SuperGovernor: `createVault`, the root's propose / timelock / execute,
+///        and `executeHooks` on the resulting Strategy;
+///      - RequestRedeem7540VaultHook and Redeem7540VaultHook, already deployed and registered on Arc.
+/// @dev FORK SETUP (what this test does that has NOT happened on Arc yet, or cannot happen on a fork):
+///      - DEPLOYMENT REPLAY: the Nest and Morpho V2 hooks are deployed through `DeployV2OtherHooks` (prod salts,
+///        locked bytecode, CREATE2 factory), so they sit at their prod addresses, but nothing is deployed on Arc;
+///      - REGISTRATION REPLAY: those hooks and the manifest's ApproveERC20Hook (0x17Dd) are registered by pranking
+///        the address that holds `GOVERNOR_ROLE` on Arc. These five `registerHook` calls are still pending;
+///      - USDC STAND-IN: Arc USDC is a facade over the native balance whose transfer hits a precompile revm lacks,
+///        so a plain ERC-20 is etched over it;
+///      - SEEDED BALANCES: `deal` funds the Strategy's USDC and cirBTC, the nOPAL BoringVault's redemption
+///        liquidity and Morpho's USDC liquidity on the stand-in. No LP deposits through the SuperVault;
+///      - IMPERSONATED FULFILMENT: Nest's redemption fill is pranked from the Safe that Nest's RolesAuthority
+///        approves; on Arc, Nest runs it;
+///      - REPAYMENT TOP-UP: the carry test `deal`s 10 USDC to cover borrow interest and NAV rounding before
+///        the full repay. In the pilot that comes from a separate reserve.
+/// @dev The logged Strategy root is TEST-ONLY: it commits a fork-created Strategy and the fork's hook set. Do not
+///      propose it for the pilot. The pilot root comes from the tree builder for the real Strategy.
+/// @dev Opt-in: it forks the live head and calls Nest's API, so it only runs with `NEST_LIVE_SMOKE=1`. CI skips
+///      it in `setUp`.
 contract NestArcStrategyLiveSmokeFork is Test {
     struct Attestation {
         string uuid;
@@ -497,7 +508,7 @@ contract NestArcStrategyLiveSmokeFork is Test {
         vm.warp(block.timestamp + agg.getHooksRootUpdateTimelock() + 1);
         agg.executeStrategyHooksRootUpdate(svStrategy);
         assertEq(agg.getStrategyHooksRoot(svStrategy), root, "root installed");
-        console2.log("strategy root:", vm.toString(root));
+        console2.log("strategy root (TEST-ONLY, fork Strategy, do not propose for the pilot):", vm.toString(root));
     }
 
     /// @dev Nest's compliance API, called for the Strategy as the caller.
