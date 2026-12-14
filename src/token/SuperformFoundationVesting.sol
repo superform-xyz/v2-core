@@ -8,11 +8,9 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 
 /// @title SuperformFoundationVesting
 /// @author Superform Labs
-/// @notice 25 fixed monthly UP installments, January 10, 2027 through January 10, 2029, at 00:00 UTC.
-/// @dev Intended only for original UP on Ethereum. No upgrades, early withdrawal, approvals or arbitrary calls.
-///      Funding must transfer actual UP. Late deposits use the existing schedule, not a new vesting period.
-///      Every outflow consumes the fixed 244,139,285 UP entitlement, including owner withdrawals after expiry.
-///      Surplus is never permissionlessly swept; only the owner can withdraw it, to the accepted recipient.
+/// @notice 25 monthly UP installments (Jan 10 2027 - Jan 10 2029, 00:00 UTC) to the sUP rewards wallet.
+/// @dev Releases are capped at 244,139,285 UP. The only other outflow is the delayed, terminal
+///      emergency exit (and the post-exit sweep), which always pays the treasury.
 contract SuperformFoundationVesting is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -20,134 +18,141 @@ contract SuperformFoundationVesting is Ownable2Step, ReentrancyGuard {
                                  ERRORS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice No funded scheduled entitlement is currently available.
+    /// @notice Nothing is releasable.
     error NOTHING_TO_RELEASE();
     /// @notice Installment index must be in [0, 24].
     error INVALID_INSTALLMENT();
-    /// @notice Owner withdrawals are locked until the final installment.
-    error VESTING_NOT_ENDED();
-    /// @notice Withdrawal amount must be positive.
-    error ZERO_AMOUNT();
-    /// @notice Withdrawal amount exceeds the available UP balance.
-    error INSUFFICIENT_BALANCE();
-    /// @notice Recipient cannot be zero or this vesting contract.
-    error INVALID_RECIPIENT();
-    /// @notice Only the pending recipient may accept.
-    error NOT_PENDING_RECIPIENT();
-    /// @notice The fixed recipient-change delay has not elapsed.
-    error RECIPIENT_DELAY_NOT_ELAPSED();
-    /// @notice Renunciation is disabled to preserve recipient recovery and post-expiry authority.
+    /// @notice The exit was executed.
+    error VESTING_EXITED();
+    /// @notice An exit is already pending.
+    error EXIT_ALREADY_PENDING();
+    /// @notice No exit is pending.
+    error NO_PENDING_EXIT();
+    /// @notice The exit delay has not elapsed.
+    error EXIT_DELAY_NOT_ELAPSED();
+    /// @notice The exit window has passed; initiate again.
+    error EXIT_EXPIRED();
+    /// @notice The exit has not been executed.
+    error NOT_EXITED();
+    /// @notice No UP to sweep.
+    error NOTHING_TO_SWEEP();
+    /// @notice Renouncing ownership is disabled.
     error RENOUNCE_OWNERSHIP_DISABLED();
 
     /*//////////////////////////////////////////////////////////////
                                  EVENTS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Scheduled UP was paid to the accepted recipient.
+    /// @notice Scheduled UP was paid.
     event Released(address indexed recipient, uint256 amount);
-    /// @notice Owner-selected UP was paid to the accepted recipient after expiry.
-    event Withdrawn(address indexed recipient, uint256 amount);
-    /// @notice A recipient proposal was created or replaced, restarting the delay.
-    event RecipientProposed(address indexed proposedRecipient, uint256 acceptAfter);
-    /// @notice The pending recipient accepted and became the payout destination.
-    event RecipientAccepted(address indexed previousRecipient, address indexed newRecipient);
-    /// @notice A pending recipient proposal was cancelled, including by ownership handover.
-    event RecipientCancelled(address indexed proposedRecipient);
+    /// @notice An exit was initiated.
+    event ExitInitiated(uint256 executableAt);
+    /// @notice The pending exit was cancelled.
+    event ExitCancelled();
+    /// @notice The exit paid the full balance to the treasury.
+    event Exited(address indexed treasury, uint256 amount);
+    /// @notice UP received after the exit was sent to the treasury.
+    event Swept(address indexed treasury, uint256 amount);
 
     /*//////////////////////////////////////////////////////////////
                                  STORAGE
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Original UP on Ethereum mainnet (18 decimals).
+    /// @notice UP on Ethereum mainnet.
     address public constant TOKEN = 0x1D926bbE67425C9F507b9A0E8030eEdc7880BF33;
-    /// @notice UP base units unlocked per calendar month.
+    /// @notice sUP rewards wallet; receives every installment.
+    address public constant RECIPIENT = 0x7B1ef3016db22f65b40817b74705aB455Ad572D6;
+    /// @notice superformfoundation.eth; receives the exit balance.
+    address public constant TREASURY = 0x0027Eea9e867845182c407d51adcaE77fb906cE2;
+    /// @notice UP unlocked per month.
     uint256 public constant INSTALLMENT_AMOUNT = 9_765_571.4 ether;
     /// @notice Number of monthly installments.
     uint256 public constant INSTALLMENT_COUNT = 25;
     /// @notice January 10, 2027 at 00:00 UTC.
     uint256 public constant FIRST_UNLOCK = 1_799_539_200;
-    /// @notice January 10, 2029 at 00:00 UTC; also the owner withdrawal boundary.
+    /// @notice January 10, 2029 at 00:00 UTC.
     uint256 public constant FINAL_UNLOCK = 1_862_697_600;
-    /// @notice Minimum delay before a proposed recipient can accept.
-    uint256 public constant RECIPIENT_CHANGE_DELAY = 48 hours;
+    /// @notice Delay between initiating and executing the exit.
+    uint256 public constant EXIT_DELAY = 48 hours;
+    /// @notice Time after the delay during which the exit can execute.
+    uint256 public constant EXIT_WINDOW = 7 days;
 
-    /// @notice Current accepted destination for every UP payout, independent of owner.
-    address public recipient;
-    /// @notice All UP paid out, including post-expiry owner withdrawals; may exceed nominal entitlement.
+    /// @notice Scheduled UP paid so far.
     uint256 public totalReleased;
-    /// @notice Proposed payout destination awaiting its acceptance.
-    address public pendingRecipient;
-    /// @notice Earliest timestamp for acceptance; zero when no proposal exists.
-    uint256 public recipientAcceptAfter;
+    /// @notice When the pending exit can execute; zero if none.
+    uint256 public exitExecutableAt;
+    /// @notice True once the exit executed; the contract is closed.
+    bool public exited;
 
-    /// @notice Deploys the fixed Foundation configuration with no configurable vesting inputs.
-    constructor() Ownable(0x7B1ef3016db22f65b40817b74705aB455Ad572D6) {
-        recipient = 0x7B1ef3016db22f65b40817b74705aB455Ad572D6;
-    }
+    /// @notice Owner starts as the sUP rewards wallet.
+    constructor() Ownable(RECIPIENT) { }
 
     /*//////////////////////////////////////////////////////////////
                             EXTERNAL FUNCTIONS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Releases all funded, unpaid scheduled entitlement to the current recipient.
+    /// @notice Pays all releasable UP to the recipient. Permissionless.
     function release() external nonReentrant {
+        if (exited) revert VESTING_EXITED();
         uint256 amount = releasable();
         if (amount == 0) revert NOTHING_TO_RELEASE();
         totalReleased += amount;
-        address destination = recipient;
-        IERC20(TOKEN).safeTransfer(destination, amount);
-        emit Released(destination, amount);
+        IERC20(TOKEN).safeTransfer(RECIPIENT, amount);
+        emit Released(RECIPIENT, amount);
     }
 
-    /// @notice Withdraws a chosen amount of UP to the current recipient at or after expiry.
-    /// @dev Consumes unpaid scheduled entitlement first. totalReleased can exceed the nominal total;
-    ///      subsequent deposits never create new entitlement. There is no arbitrary destination.
-    /// @param amount Positive UP amount in base units, no greater than the current balance.
-    function withdraw(uint256 amount) external onlyOwner nonReentrant {
-        if (block.timestamp < FINAL_UNLOCK) revert VESTING_NOT_ENDED();
-        if (amount == 0) revert ZERO_AMOUNT();
-        if (amount > IERC20(TOKEN).balanceOf(address(this))) revert INSUFFICIENT_BALANCE();
-        totalReleased += amount;
-        address destination = recipient;
-        IERC20(TOKEN).safeTransfer(destination, amount);
-        emit Withdrawn(destination, amount);
+    /// @notice Starts the exit delay. Releases keep working meanwhile.
+    /// @dev An expired exit can be replaced without cancelling it first.
+    function initiateExit() external onlyOwner {
+        if (exited) revert VESTING_EXITED();
+        uint256 pendingAt = exitExecutableAt;
+        if (pendingAt != 0 && block.timestamp <= pendingAt + EXIT_WINDOW) revert EXIT_ALREADY_PENDING();
+        uint256 executableAt = block.timestamp + EXIT_DELAY;
+        exitExecutableAt = executableAt;
+        emit ExitInitiated(executableAt);
     }
 
-    /// @notice Proposes a new independent payout recipient; replacement restarts the delay.
-    /// @param proposedRecipient Address that must accept after the fixed 48-hour delay.
-    function proposeRecipient(address proposedRecipient) external onlyOwner {
-        if (proposedRecipient == address(0) || proposedRecipient == address(this)) revert INVALID_RECIPIENT();
-        pendingRecipient = proposedRecipient;
-        recipientAcceptAfter = block.timestamp + RECIPIENT_CHANGE_DELAY;
-        emit RecipientProposed(proposedRecipient, recipientAcceptAfter);
+    /// @notice Cancels the pending exit.
+    function cancelExit() external onlyOwner {
+        if (exitExecutableAt == 0) revert NO_PENDING_EXIT();
+        delete exitExecutableAt;
+        emit ExitCancelled();
     }
 
-    /// @notice Accepts the pending recipient role after the delay, without changing vesting entitlement.
-    function acceptRecipient() external {
-        if (msg.sender != pendingRecipient) revert NOT_PENDING_RECIPIENT();
-        if (block.timestamp < recipientAcceptAfter) revert RECIPIENT_DELAY_NOT_ELAPSED();
-        address previousRecipient = recipient;
-        recipient = msg.sender;
-        delete pendingRecipient;
-        delete recipientAcceptAfter;
-        emit RecipientAccepted(previousRecipient, msg.sender);
+    /// @notice Closes the contract and sends the full UP balance to the treasury.
+    /// @dev Only executable within EXIT_WINDOW after the delay, so an old initiation
+    ///      cannot be held and executed later without fresh 48h notice.
+    function executeExit() external onlyOwner nonReentrant {
+        uint256 executableAt = exitExecutableAt;
+        if (executableAt == 0) revert NO_PENDING_EXIT();
+        if (block.timestamp < executableAt) revert EXIT_DELAY_NOT_ELAPSED();
+        if (block.timestamp > executableAt + EXIT_WINDOW) revert EXIT_EXPIRED();
+        exited = true;
+        delete exitExecutableAt;
+        uint256 amount = IERC20(TOKEN).balanceOf(address(this));
+        if (amount != 0) IERC20(TOKEN).safeTransfer(TREASURY, amount);
+        emit Exited(TREASURY, amount);
     }
 
-    /// @notice Cancels a pending recipient change; no-op when none exists.
-    function cancelRecipient() external onlyOwner {
-        _cancelRecipient();
+    /// @notice Sends UP received after the exit to the treasury. Permissionless.
+    /// @dev Releases are closed after the exit, so UP arriving later (e.g. funding sent
+    ///      to an already-exited contract) would otherwise be locked forever.
+    function sweepToTreasury() external nonReentrant {
+        if (!exited) revert NOT_EXITED();
+        uint256 amount = IERC20(TOKEN).balanceOf(address(this));
+        if (amount == 0) revert NOTHING_TO_SWEEP();
+        IERC20(TOKEN).safeTransfer(TREASURY, amount);
+        emit Swept(TREASURY, amount);
     }
 
-    /// @notice Starts a two-step ownership change and invalidates any pending recipient proposal.
-    /// @dev Zero cancels a pending owner transfer, matching Ownable2Step. Recipient is unchanged.
-    /// @param newOwner Proposed owner; cannot be this contract.
+    /// @notice Starts a two-step ownership change; rejects this contract as owner.
+    /// @param newOwner Proposed owner.
     function transferOwnership(address newOwner) public override onlyOwner {
         if (newOwner == address(this)) revert OwnableInvalidOwner(newOwner);
-        _cancelRecipient();
         super.transferOwnership(newOwner);
     }
 
-    /// @notice Always reverts, preserving recovery and post-expiry withdrawal authority.
+    /// @notice Always reverts.
     function renounceOwnership() public view override onlyOwner {
         revert RENOUNCE_OWNERSHIP_DISABLED();
     }
@@ -156,18 +161,15 @@ contract SuperformFoundationVesting is Ownable2Step, ReentrancyGuard {
                               VIEW FUNCTIONS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Returns unpaid scheduled UP capped by the current token balance.
-    /// @dev All outflows consume entitlement; subtraction saturates after owner withdrawals exceed it.
+    /// @notice Unpaid scheduled UP, capped by balance; zero after exit.
     function releasable() public view returns (uint256) {
-        uint256 scheduled = scheduledAmount(block.timestamp);
-        if (totalReleased >= scheduled) return 0;
-        uint256 unpaid = scheduled - totalReleased;
+        if (exited) return 0;
+        uint256 unpaid = scheduledAmount(block.timestamp) - totalReleased;
         uint256 balance = IERC20(TOKEN).balanceOf(address(this));
         return unpaid < balance ? unpaid : balance;
     }
 
-    /// @notice Returns cumulative scheduled UP at a timestamp, independent of funding and payouts.
-    /// @param timestamp Unix timestamp in seconds.
+    /// @notice Cumulative scheduled UP at `timestamp`.
     function scheduledAmount(uint256 timestamp) public pure returns (uint256) {
         uint256[25] memory timestamps = _unlockTimestamps();
         for (uint256 i; i < INSTALLMENT_COUNT; ++i) {
@@ -176,8 +178,7 @@ contract SuperformFoundationVesting is Ownable2Step, ReentrancyGuard {
         return INSTALLMENT_COUNT * INSTALLMENT_AMOUNT;
     }
 
-    /// @notice Returns the fixed UTC unlock timestamp for a zero-based installment.
-    /// @param index Installment index, from January 2027 (0) through January 2029 (24).
+    /// @notice Unlock timestamp of installment `index` (0-24).
     function unlockTimestamp(uint256 index) public pure returns (uint256) {
         if (index >= INSTALLMENT_COUNT) revert INVALID_INSTALLMENT();
         return _unlockTimestamps()[index];
@@ -187,22 +188,8 @@ contract SuperformFoundationVesting is Ownable2Step, ReentrancyGuard {
                             INTERNAL FUNCTIONS
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Also clears proposals made between ownership nomination and acceptance.
-    function _transferOwnership(address newOwner) internal override {
-        _cancelRecipient();
-        super._transferOwnership(newOwner);
-    }
-
-    function _cancelRecipient() internal {
-        address proposedRecipient = pendingRecipient;
-        if (proposedRecipient == address(0)) return;
-        delete pendingRecipient;
-        delete recipientAcceptAfter;
-        emit RecipientCancelled(proposedRecipient);
-    }
-
     function _unlockTimestamps() internal pure returns (uint256[25] memory) {
-        // The tenth at 00:00 UTC in each calendar month; February 2028 has 29 days.
+        // 10th of each month, 00:00 UTC.
         return [
             uint256(1_799_539_200),
             1_802_217_600,
