@@ -99,6 +99,7 @@ CORE_CONTRACTS=(
     "SuperDestinationValidator"
     "SuperNativePaymaster"
     "SuperSponsorshipPaymaster"
+    "SuperformFoundationVesting"
 )
 
 # Hook contracts from specified directories
