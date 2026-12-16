@@ -155,92 +155,108 @@ def analyse(results: list[ChainResult]) -> tuple[list[dict], list[str], dict[int
     return inconsistencies, nowhere, stale
 
 
+SHORT = {1: "ETH", 8453: "BASE", 56: "BNB", 14: "FLR", 747474: "KAT", 999: "HYPE", 5042: "ARC", 4663: "RH"}
+LEGEND = "✅ registered · ❌ deployed, not registered · `·` not deployed · `?` chain skipped"
+
+
+def _short(addr: str) -> str:
+    return f"{addr[:6]}…{addr[-4:]}"
+
+
+def _cell(r: ChainResult, name: str) -> str:
+    if name not in r.deployed:
+        return "·"
+    if not r.ok:
+        return "?"
+    return "✅" if r.deployed[name] in r.registered else "❌"
+
+
+def _matrix(results: list[ChainResult], names: list[str]) -> list[str]:
+    """One row per hook, one narrow column per chain. The address column is shown once when it is the same everywhere."""
+    out = [
+        "| Hook | Address | " + " | ".join(SHORT.get(r.chain.chain_id, r.chain.name) for r in results) + " |",
+        "|---|---|" + ":-:|" * len(results),
+    ]
+    for name in names:
+        addrs = {r.deployed[name] for r in results if name in r.deployed}
+        addr = f"`{_short(next(iter(addrs)))}`" if len(addrs) == 1 else "differs per chain"
+        out.append(f"| `{name}` | {addr} | " + " | ".join(_cell(r, name) for r in results) + " |")
+    return out
+
+
 def render(results: list[ChainResult], inconsistencies, nowhere, stale) -> str:
+    to_decide = {i["hook"] for i in inconsistencies}
+    skipped = [r for r in results if not r.ok]
+
     out = ["# Hook registration in prod SuperGovernor", ""]
-    out += ["| Chain | Status | Deployed hooks | Registered (current) | Not registered | Registered, not current |", "|---|---|---|---|---|---|"]
+    if inconsistencies:
+        out.append(f"**{len(inconsistencies)} hooks need a decision**: registered on some chains but not on others where they are deployed.")
+    else:
+        out.append("**No inconsistencies.** Every hook registered on one chain is registered everywhere it is deployed.")
+    if skipped:
+        out.append("")
+        out.append("Skipped: " + "; ".join(f"{r.chain.name}: {r.error}" for r in skipped))
+    out.append("")
+
+    # 1. Overview
+    out += [
+        "## Overview",
+        "",
+        "| Chain | Deployed | Registered | Not registered | Of which need a decision | Old addresses still registered |",
+        "|---|--:|--:|--:|--:|--:|",
+    ]
     for r in results:
+        label = f"{r.chain.name} ({r.chain.chain_id})"
         if not r.ok:
-            out.append(f"| {r.chain.name} ({r.chain.chain_id}) | SKIPPED: {r.error} | {len(r.deployed) or '-'} | - | - | - |")
+            out.append(f"| {label} | {len(r.deployed) or '-'} | skipped | | | |")
             continue
-        current = sum(1 for a in r.deployed.values() if a in r.registered)
+        missing = [n for n, a in r.deployed.items() if a not in r.registered]
         out.append(
-            f"| {r.chain.name} ({r.chain.chain_id}) | ok | {len(r.deployed)} | {current} | {len(r.deployed) - current} | {len(stale.get(r.chain.chain_id, []))} |"
+            f"| {label} | {len(r.deployed)} | {len(r.deployed) - len(missing)} | {len(missing)} | "
+            f"{sum(1 for n in missing if n in to_decide)} | {len(stale.get(r.chain.chain_id, []))} |"
         )
     out.append("")
 
-    out.append(f"## Inconsistent registrations: {len(inconsistencies)} (fails the check)")
-    out.append("Registered on some chains, but not on other chains where the same hook is deployed.")
-    out.append("")
+    # 2. The hooks that fail the check, as a compact matrix
     if inconsistencies:
-        out += ["| Hook | Registered on | Missing on (address) |", "|---|---|---|"]
-        for i in inconsistencies:
-            missing = "<br>".join(f"{c} `{a}`" for c, a in i["missing_on"])
-            out.append(f"| `{i['hook']}` | {', '.join(i['registered_on'])} | {missing} |")
-    else:
-        out.append("None.")
-    out.append("")
+        out += [f"## Needs a decision ({len(inconsistencies)})", "", LEGEND, ""]
+        out += _matrix(results, sorted(to_decide))
+        out.append("")
 
-    out += _render_matrix(results, {i["hook"] for i in inconsistencies})
-    out += _render_per_chain(results)
+        # 3. Per chain: exactly what to register to make it consistent, full addresses
+        out += ["## To register, per chain", "", "Only the hooks above. Full addresses, ready for `registerHook`.", ""]
+        for r in results:
+            if not r.ok:
+                continue
+            rows = sorted((n, a) for n, a in r.deployed.items() if n in to_decide and a not in r.registered)
+            if not rows:
+                continue
+            out.append(f"<details><summary><b>{r.chain.name} ({r.chain.chain_id})</b>: {len(rows)} hooks</summary>\n")
+            out += ["| Hook | Address |", "|---|---|"] + [f"| `{n}` | `{a}` |" for n, a in rows]
+            out.append("\n</details>\n")
 
-    out.append(f"<details><summary>Deployed but registered on no chain: {len(nowhere)} (info)</summary>\n")
-    out += [f"- `{n}`" for n in nowhere] or ["None."]
+    # 4. Everything else, collapsed
+    out += ["## Reference", ""]
+    all_names = sorted({n for r in results for n in r.deployed})
+    out.append(f"<details><summary>All deployed hooks ({len(all_names)}), every chain</summary>\n")
+    out += [LEGEND, ""] + _matrix(results, all_names)
     out.append("\n</details>\n")
 
-    total_stale = sum(len(v) for v in stale.values())
-    out.append(f"<details><summary>Registered addresses that are not the current deployment of any hook: {total_stale} (info)</summary>\n")
+    out.append(f"<details><summary>Deployed but registered on no chain ({len(nowhere)})</summary>\n")
+    out += _matrix(results, nowhere) if nowhere else ["None."]
+    out.append("\n</details>\n")
+
     names = {r.chain.chain_id: r.chain.name for r in results}
+    total_stale = sum(len(v) for v in stale.values())
+    out.append(f"<details><summary>Old addresses still registered ({total_stale}): not the current deployment of any hook</summary>\n")
     for cid, addrs in stale.items():
-        out.append(f"**{names[cid]} ({cid})**: " + ", ".join(f"`{a}`" for a in addrs))
+        out.append(f"**{names[cid]} ({cid})**, {len(addrs)}:\n")
+        out += [f"- `{a}`" for a in addrs]
         out.append("")
     if not stale:
         out.append("None.")
     out.append("\n</details>")
     return "\n".join(out) + "\n"
-
-
-def _render_matrix(results: list[ChainResult], inconsistent: set[str]) -> list[str]:
-    """One row per hook, one column per chain: registered / deployed but not registered / not deployed."""
-    names = sorted({n for r in results for n in r.deployed})
-    out = [
-        "## Registration matrix",
-        "✅ registered · ❌ deployed, not registered · `–` not deployed on that chain · `?` chain skipped · "
-        "⚠️ registered on some chains but not on others where deployed",
-        "",
-        "| Hook | " + " | ".join(r.chain.name for r in results) + " |",
-        "|---|" + "---|" * len(results),
-    ]
-    for name in names:
-        cells = []
-        for r in results:
-            if name not in r.deployed:
-                cells.append("–")
-            elif not r.ok:
-                cells.append("?")
-            else:
-                cells.append("✅" if r.deployed[name] in r.registered else "❌")
-        flag = "⚠️ " if name in inconsistent else ""
-        out.append(f"| {flag}`{name}` | " + " | ".join(cells) + " |")
-    out.append("")
-    return out
-
-
-def _render_per_chain(results: list[ChainResult]) -> list[str]:
-    """Per chain: the deployed hooks that are not registered, with the address to register."""
-    out = ["## Not registered, per chain", ""]
-    for r in results:
-        if not r.ok:
-            out.append(f"<details><summary>{r.chain.name} ({r.chain.chain_id}): skipped ({r.error})</summary>\n\n</details>\n")
-            continue
-        missing = sorted((n, a) for n, a in r.deployed.items() if a not in r.registered)
-        out.append(f"<details><summary>{r.chain.name} ({r.chain.chain_id}): {len(missing)} not registered</summary>\n")
-        if missing:
-            out += ["| Hook | Address |", "|---|---|"]
-            out += [f"| `{n}` | `{a}` |" for n, a in missing]
-        else:
-            out.append("All deployed hooks are registered.")
-        out.append("\n</details>\n")
-    return out
 
 
 def main() -> int:
