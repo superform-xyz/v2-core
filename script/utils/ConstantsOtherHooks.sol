@@ -12,6 +12,9 @@ abstract contract ConstantsOtherHooks {
     // Katana: docs.morpho.org/get-started/resources/addresses (Katana section), code confirmed on chain 2026-11-12.
     // The canonical 0xBBBB… address is EMPTY on Katana; Morpho deployed there without the vanity address.
     address internal constant MORPHO_KATANA = 0xD50F2DffFd62f94Ee4AEd9ca05C61d0753268aBc;
+    // Arc (5042): no vanity address either. Code confirmed on chain 2026-12-11; hosts the cirBTC/USDC market
+    // 0xc2db905f…5815d (LLTV 86%) used by the SuperCircBTC carry pilot.
+    address internal constant MORPHO_ARC = 0x34CD04070dD72b14E241112F6d83812Df5Af7fCD;
 
     // Euler EVK singletons per chain (source: euler-xyz/euler-interfaces CoreAddresses.json, verified).
     // One canonical EVC and one canonical GenericFactory (eVaultFactory) per chain; both are
