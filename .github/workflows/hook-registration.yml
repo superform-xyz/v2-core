@@ -1,0 +1,59 @@
+name: "Hook registration (prod SuperGovernor)"
+
+# Compares the hooks in script/output/prod/<chainId>/*-latest.json with SuperGovernor.getRegisteredHooks() on every
+# SuperVault chain. Warns (never fails) when a hook is registered on some chains but not on others where it is also
+# deployed; everything is reported in the job summary. See script/run/tooling/check_hook_registration.py.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *" # daily, 06:00 UTC
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - "script/output/prod/**"
+      - "script/run/tooling/check_hook_registration.py"
+      - ".github/workflows/hook-registration.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ETHEREUM_RPC_URL: ${{ secrets.ETHEREUM_RPC_URL }}
+      BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+      BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
+      FLARE_RPC_URL: ${{ secrets.FLARE_RPC_URL }}
+      ARC_RPC_URL: ${{ secrets.ARC_RPC_URL }}
+      # Not configured as repo secrets yet. Katana and HyperEVM fall back to their public RPCs; Robinhood is
+      # reported as SKIPPED until RH_RPC_URL exists. An unset secret yields an empty var, which the script treats
+      # as unset.
+      KATANA_RPC_URL: ${{ secrets.KATANA_RPC_URL }}
+      HYPEREVM_RPC_URL: ${{ secrets.HYPEREVM_RPC_URL }}
+      RH_RPC_URL: ${{ secrets.RH_RPC_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check hook registration
+        run: python3 -I script/run/tooling/check_hook_registration.py --summary "$GITHUB_STEP_SUMMARY" --json hook-registration.json
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hook-registration
+          path: hook-registration.json
+          if-no-files-found: ignore
