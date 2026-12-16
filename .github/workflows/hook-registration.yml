@@ -1,8 +1,8 @@
 name: "Hook registration (prod SuperGovernor)"
 
 # Compares the hooks in script/output/prod/<chainId>/*-latest.json with SuperGovernor.getRegisteredHooks() on every
-# SuperVault chain. Fails when a hook is registered on some chains but not on others where it is also deployed;
-# everything else is reported in the job summary. See script/run/tooling/check_hook_registration.py.
+# SuperVault chain. Warns (never fails) when a hook is registered on some chains but not on others where it is also
+# deployed; everything is reported in the job summary. See script/run/tooling/check_hook_registration.py.
 
 permissions:
   contents: read

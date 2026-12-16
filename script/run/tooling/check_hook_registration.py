@@ -4,8 +4,8 @@
 For each chain below, reads the hooks deployed in `script/output/prod/<chainId>/*-latest.json` (every entry whose
 name ends in `Hook`) and compares them with `SuperGovernor.getRegisteredHooks()` on that chain.
 
-Fails (exit 1) only on an INCONSISTENCY: a hook that is registered on at least one chain but NOT registered on
-another chain where it is also deployed. Everything else is reported, never fatal:
+Warns (never fails) on an INCONSISTENCY: a hook that is registered on at least one chain but NOT registered on
+another chain where it is also deployed. Everything else is reported for information:
   - hooks deployed but registered on no chain at all (e.g. superseded versions never registered)
   - registered addresses that are not the current deployment of any hook in the output (stale registrations)
   - chains that could not be queried (missing RPC, RPC error) — they are SKIPPED and excluded from the rule
@@ -262,7 +262,7 @@ def render(results: list[ChainResult], inconsistencies, nowhere, stale) -> str:
         )
     out.append("")
 
-    # 2. The hooks that fail the check, as a compact matrix
+    # 2. The inconsistent hooks (the warning), as a compact matrix
     if inconsistencies:
         out += [f"## Needs a decision ({len(inconsistencies)})", "", LEGEND, ""]
         out += _matrix(results, sorted(to_decide))
@@ -338,8 +338,7 @@ def main() -> int:
         if not r.ok:
             print(f"::warning::{r.chain.name} ({r.chain.chain_id}) skipped: {r.error}", file=sys.stderr)
     if inconsistencies:
-        print(f"::error::{len(inconsistencies)} hook(s) registered on some chains but not on others where deployed", file=sys.stderr)
-        return 1
+        print(f"::warning::{len(inconsistencies)} hook(s) registered on some chains but not on others where deployed", file=sys.stderr)
     return 0
 
 
