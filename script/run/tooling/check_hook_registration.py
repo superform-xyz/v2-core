@@ -25,6 +25,7 @@ import glob
 import json
 import os
 import sys
+import unicodedata
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -156,19 +157,19 @@ def analyse(results: list[ChainResult]) -> tuple[list[dict], list[str], dict[int
 
 
 SHORT = {1: "ETH", 8453: "BASE", 56: "BNB", 14: "FLR", 747474: "KAT", 999: "HYPE", 5042: "ARC", 4663: "RH"}
-LEGEND = "✅ registered · ❌ deployed, not registered · `·` not deployed · `?` chain skipped"
+LEGEND = "`yes` registered, `NO` deployed but not registered, `-` not deployed, `?` chain skipped"
 
 
 def _short(addr: str) -> str:
-    return f"{addr[:6]}…{addr[-4:]}"
+    return f"{addr[:6]}..{addr[-4:]}"
 
 
 def _cell(r: ChainResult, name: str) -> str:
     if name not in r.deployed:
-        return "·"
+        return "-"
     if not r.ok:
         return "?"
-    return "✅" if r.deployed[name] in r.registered else "❌"
+    return "yes" if r.deployed[name] in r.registered else "NO"
 
 
 def _matrix(results: list[ChainResult], names: list[str]) -> list[str]:
@@ -181,6 +182,50 @@ def _matrix(results: list[ChainResult], names: list[str]) -> list[str]:
         addrs = {r.deployed[name] for r in results if name in r.deployed}
         addr = f"`{_short(next(iter(addrs)))}`" if len(addrs) == 1 else "differs per chain"
         out.append(f"| `{name}` | {addr} | " + " | ".join(_cell(r, name) for r in results) + " |")
+    return out
+
+
+def _width(text: str) -> int:
+    """Monospace display width: emoji such as ✅ and ❌ take two columns, variation selectors none."""
+    return sum(0 if unicodedata.combining(ch) or ch == "\ufe0f" else 2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def _align_tables(lines: list[str]) -> list[str]:
+    """Pads every Markdown table so its columns line up in the raw text too (logs, plain editors)."""
+    out, block = [], []
+
+    def flush() -> None:
+        if not block:
+            return
+        rows = [[c.strip() for c in line.strip()[1:-1].split("|")] for line in block]
+        sep = rows[1]
+        widths = [max(3, *(_width(r[i]) for j, r in enumerate(rows) if j != 1)) for i in range(len(sep))]
+        for j, r in enumerate(rows):
+            if j == 1:
+                cells = []
+                for c, w in zip(sep, widths):
+                    left, right = c.startswith(":"), c.endswith(":")
+                    cells.append((":" if left else "-") + "-" * (w - 2) + (":" if right else "-"))
+            else:
+                cells = []
+                for c, w, a in zip(r, widths, sep):
+                    pad = w - _width(c)
+                    if a.startswith(":") and a.endswith(":"):
+                        cells.append(" " * (pad // 2) + c + " " * (pad - pad // 2))
+                    elif a.endswith(":"):
+                        cells.append(" " * pad + c)
+                    else:
+                        cells.append(c + " " * pad)
+            out.append("| " + " | ".join(cells) + " |")
+        block.clear()
+
+    for line in lines:
+        if line.startswith("|"):
+            block.append(line)
+        else:
+            flush()
+            out.append(line)
+    flush()
     return out
 
 
@@ -256,7 +301,7 @@ def render(results: list[ChainResult], inconsistencies, nowhere, stale) -> str:
     if not stale:
         out.append("None.")
     out.append("\n</details>")
-    return "\n".join(out) + "\n"
+    return "\n".join(_align_tables(out)) + "\n"
 
 
 def main() -> int:
