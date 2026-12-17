@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+// external
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { IERC4626 } from "@openzeppelin/contracts/interfaces/IERC4626.sol";
+import { IERC20Metadata } from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
+import { Test } from "forge-std/Test.sol";
+import { console2 } from "forge-std/console2.sol";
+
+// Superform
+import { ISuperHook } from "../../src/interfaces/ISuperHook.sol";
+import { HookSubTypes } from "../../src/libraries/HookSubTypes.sol";
+import { UpdateRedeemNestVaultHook } from "../../src/hooks/vaults/nest/UpdateRedeemNestVaultHook.sol";
+import {
+    ArcUsdcStandIn,
+    INestVault,
+    IArcSuperVaultStrategy,
+    IArcSuperVaultAggregator,
+    IPredicateRegistryLike
+} from "./NestNopalAsyncRedeemArcFork.t.sol";
+import { IArcGovernorRegistry, INestQuote } from "./NestArcStrategyLiveSmokeFork.t.sol";
+import {
+    IArcStrategyRedeem,
+    IArcAggregatorPps,
+    IArcGovernorPpsOracle,
+    ISuperVaultRequest
+} from "./SuperCircBtcArcCarryFork.t.sol";
+
+/// @dev The getters every BaseHook exposes
+interface IBaseHookView {
+    function subtype() external view returns (bytes32);
+    function hookType() external view returns (ISuperHook.HookType);
+}
+
+/// @title NestArcDeployedHooksSuperVaultFork
+/// @author Superform Labs
+/// @notice The Nest hooks AS DEPLOYED on Arc prod, driven through a SuperVault: an LP deposits USDC, the Strategy
+///         invests it in Nest nOPAL, the yield is published as PPS, the LP asks for everything back, the Strategy
+///         exits Nest (request, partial fill, resize, fill, claim) and the LP withdraws its deposit plus the yield.
+/// @dev Unlike `NestArcStrategyLiveSmokeFork` and `SuperCircBtcArcCarryFork`, nothing is deployed here: the
+///      Nest hooks are the contracts at their prod addresses, checked byte for byte against
+///      `script/locked-bytecode/`.
+/// @dev LIVE ON ARC at the pinned block (after the Nest deploy, block 36,807,846): both Nest hooks; Nest's nOPAL
+///      vault, compliance proxy and Predicate registry (every attestation is validated by the live registry);
+///      the SuperVaultAggregator, SuperGovernor, `createVault`, the root timelock, the SuperVault's
+///      deposit / requestRedeem / fulfil / withdraw; ApproveERC20Hook 0x1851, RequestRedeem7540VaultHook and
+///      Redeem7540VaultHook, which are already registered.
+/// @dev FORK SETUP:
+///      - REGISTRATION REPLAY: the two Nest `registerHook` calls are still pending on Arc, so they are replayed by
+///        pranking the GOVERNOR_ROLE holder. `test_Deployed_Unregistered_RefusedByTheStrategy` shows the state
+///        before that step;
+///      - TEST ATTESTER: Nest's signing key is not available, so the registry owner registers a test key. Caller
+///        binding, expiry, single use and the signature are still checked by the live registry;
+///      - USDC STAND-IN: Arc USDC is a facade over the native balance (a precompile revm lacks), so a plain
+///        ERC-20 is etched over it and nOPAL's USDC liquidity is re-seeded on it;
+///      - IMPERSONATED FULFILMENT: Nest's redemption fill is pranked from the authority-approved Safe;
+///      - NOPAL YIELD: the rate does not move at a pinned block, so Nest's accountant is mocked;
+///      - PPS: the validator update is replayed by pranking the live PPS oracle (`forwardPPS`).
+/// @dev The fork vault has zero fees and default PPS limits. It is not a production configuration.
+contract NestArcDeployedHooksSuperVaultFork is Test {
+    using Math for uint256;
+
+    struct Attestation {
+        string uuid;
+        uint256 expiration;
+        address attester;
+        bytes signature;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              LIVE ARC
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev After both Nest deploy txs (36,807,842 and 36,807,846)
+    uint256 internal constant ARC_FORK_BLOCK = 36_810_000;
+
+    /// @dev script/output/prod/5042/Arc-latest.json
+    address internal constant NEST_DEPOSIT_HOOK = 0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24;
+    address internal constant NEST_UPDATE_HOOK = 0x76a508261872e611850Bc344388e01403045CA9D;
+
+    address internal constant NEST_VAULT = 0xD258029cF5a177e3306E09Fbea63424543a505c0;
+    address internal constant NOPAL = 0x119Dd7dAFf816f29D7eE47596ae5E4bdC4299165;
+    address internal constant ARC_USDC = 0x3600000000000000000000000000000000000000;
+    address internal constant NEST_FULFILLER = 0x4371e7eC29BbB60872E15C5123C3CaC948967Eb7;
+    address internal constant NEST_COMPLIANCE_PROXY = 0xB65B65CfF0CA1f3cc12fe58a13110E43DfA999F1;
+    address internal constant PREDICATE_REGISTRY = 0xe15a8Ca5BD8464283818088c1760d8f23B6a216E;
+    address internal constant PREDICATE_GATE = 0xAc002355Fe37C73e9E53BE8296D4A75eeCC257ef;
+    address internal constant NEST_ACCOUNTANT = 0x2afa49257C960dB6d9D7114EEb085c2db1CCD98e;
+
+    /// @dev Already registered on Arc's SuperGovernor
+    address internal constant APPROVE_ERC20_HOOK = 0x1851A98471ADE4a115B6FB7bd42934a200e58d9E;
+    address internal constant REQUEST_REDEEM_HOOK = 0x343Cd015339Be39d62d220313654600BbC24cd08;
+    address internal constant REDEEM_HOOK = 0xAaBdD86B2cE655422F319C22765e26CfA6873943;
+
+    address internal constant SV_AGGREGATOR = 0x10AC0b33e1C4501CF3ec1cB1AE51ebfdbd2d4698;
+    address internal constant SV_GOVERNOR = 0xB5396ef2bF8CA360cEB4166b77AFb2bed20e74d4;
+    address internal constant GOVERNOR_ROLE_HOLDER = 0x9e01f41da2212C1FBc32A041CfAEF72479FA48eC;
+
+    /*//////////////////////////////////////////////////////////////
+                                PARAMS
+    //////////////////////////////////////////////////////////////*/
+
+    uint256 internal constant LEAF_DEPOSIT = 0;
+    uint256 internal constant LEAF_APPROVE = 1;
+    uint256 internal constant LEAF_REQUEST = 2;
+    uint256 internal constant LEAF_UPDATE = 3;
+    uint256 internal constant LEAF_REDEEM = 4;
+
+    uint256 internal constant LP_DEPOSIT = 10_000e6;
+    uint256 internal constant YIELD_BPS = 10_050; // +0.50% nOPAL mark
+    bytes32 internal constant UNUSED_ORACLE_ID = keccak256("nest deployed: the strategy books via PPS");
+
+    /*//////////////////////////////////////////////////////////////
+                                 STATE
+    //////////////////////////////////////////////////////////////*/
+
+    address internal superVault;
+    address internal strategy;
+    address internal manager = makeAddr("nestManager");
+    address internal lp = makeAddr("nestLp");
+    address internal attester;
+    uint256 internal attesterKey;
+    uint256 internal attestationNonce;
+    bytes32[] internal leaves;
+
+    function setUp() public {
+        vm.createSelectFork(vm.envString("ARC_RPC_URL"), ARC_FORK_BLOCK);
+        assertEq(block.chainid, 5042, "fork is Arc");
+
+        // fork-only: USDC stand-in, and nOPAL's redemption liquidity re-seeded on it
+        assertEq(INestVault(NEST_VAULT).asset(), ARC_USDC, "fixture drift: vault asset");
+        vm.etch(ARC_USDC, address(new ArcUsdcStandIn()).code);
+        deal(ARC_USDC, NOPAL, 10_000_000e6);
+
+        _registerTestAttester();
+        _createVaultAndRoot();
+        _refreshPps();
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                         1. THE DEPLOYED CONTRACTS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice The code at both prod addresses is the locked build: identical except the two immutable words,
+    ///         which hold the hook's subtype. Neither hook is registered yet.
+    function test_Deployed_CodeMatchesLockedBytecode_NotRegisteredYet() public view {
+        _assertLockedCode(NEST_DEPOSIT_HOOK, "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540);
+        _assertLockedCode(NEST_UPDATE_HOOK, "UpdateRedeemNestVaultHook", HookSubTypes.CANCEL_REDEEM_REQUEST);
+
+        assertEq(uint8(IBaseHookView(NEST_DEPOSIT_HOOK).hookType()), uint8(ISuperHook.HookType.INFLOW), "INFLOW");
+        assertEq(
+            uint8(IBaseHookView(NEST_UPDATE_HOOK).hookType()), uint8(ISuperHook.HookType.NONACCOUNTING), "NONACCOUNTING"
+        );
+
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertFalse(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook not registered yet");
+        assertFalse(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook not registered yet");
+        assertTrue(gov.isHookRegistered(APPROVE_ERC20_HOOK), "ApproveERC20Hook 0x1851 registered");
+        assertTrue(gov.isHookRegistered(REQUEST_REDEEM_HOOK), "RequestRedeem7540VaultHook registered");
+        assertTrue(gov.isHookRegistered(REDEEM_HOOK), "Redeem7540VaultHook registered");
+    }
+
+    /// @notice Today, before `registerHook`: a valid leaf for the deployed deposit hook is still refused by the
+    ///         Strategy, and nothing moves.
+    function test_Deployed_Unregistered_RefusedByTheStrategy() public {
+        _lpDeposit(lp, LP_DEPOSIT);
+        IArcSuperVaultStrategy.ExecuteArgs memory a =
+            _args1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        vm.prank(manager);
+        vm.expectRevert(IArcSuperVaultStrategy.INVALID_HOOK.selector);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), LP_DEPOSIT, "USDC untouched");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "no nOPAL");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             2. FULL FLOW
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice LP deposit -> Nest deposit -> yield published -> LP requests redeem -> Nest exit with a partial
+    ///         fill, a resize of the rest, a second fill and one claim -> LP fulfilled and withdrawn.
+    function test_FullFlow_LpDeposit_NestInvest_PartialFillResize_LpWithdrawsWithYield() public {
+        _registerNestHooks();
+
+        // ── 1. LP deposits USDC into the SuperVault; it lands on the Strategy
+        uint256 shares = _lpDeposit(lp, LP_DEPOSIT);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), LP_DEPOSIT, "LP USDC on the strategy");
+        console2.log("LP SuperVault shares:", shares);
+
+        // ── 2. the Strategy invests everything in nOPAL through the deployed deposit hook
+        uint256 quote = INestQuote(NEST_VAULT).previewDeposit(LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, quote);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        console2.log("nOPAL minted / quoted:", nopal, quote);
+        assertEq(nopal, quote, "minted the previewDeposit quote");
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), 0, "no idle USDC");
+        assertEq(IERC20(ARC_USDC).allowance(strategy, NEST_COMPLIANCE_PROXY), 0, "no allowance left");
+
+        // ── 3. a day of nOPAL yield, published by the validators
+        vm.warp(block.timestamp + 1 days);
+        _markNopal(YIELD_BPS);
+        uint256 nav = _publishNavPps();
+        console2.log("NAV after yield (USDC):", nav);
+        assertGt(nav, LP_DEPOSIT, "the yield is in the NAV");
+
+        // ── 4. the LP asks for everything; the Strategy has no USDC to pay it yet
+        vm.prank(lp);
+        ISuperVaultRequest(superVault).requestRedeem(shares, lp, lp);
+        uint256 owed = _theoreticalAssets(shares);
+        console2.log("owed at the published PPS (USDC):", owed);
+        // PPS has the share decimals (6), so it is truncated: the LP is owed at most supply / 1e6 units below NAV
+        assertLe(nav - owed, _ppsRoundingBound(shares), "PPS truncation only");
+        vm.prank(manager);
+        vm.expectRevert(IArcStrategyRedeem.INSUFFICIENT_LIQUIDITY.selector);
+        IArcStrategyRedeem(strategy).fulfillRedeemRequests(_one(lp), _one(owed));
+
+        // ── 5. exit Nest: approve + request all nOPAL
+        _approveAndRequest(nopal);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), nopal, "all pending at Nest");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "nOPAL escrowed by Nest");
+
+        // ── 6. Nest fills 60%; the deployed update hook resizes the rest down to half of it
+        uint256 fill1 = nopal * 60 / 100;
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, fill1);
+        uint256 pending = INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy);
+        uint256 target = pending / 2;
+        _exec1(NEST_UPDATE_HOOK, _updateData(target, pending, fill1), LEAF_UPDATE, pending - target);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), target, "resized");
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy), fill1, "fill untouched");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), pending - target, "released nOPAL back");
+
+        // the NAV is unchanged by the exit so far: every share is still counted once
+        assertApproxEqAbs(_nav(), nav, 2, "NAV conserved through request, fill and resize");
+
+        // ── 7. the released nOPAL is requested again; Nest fills everything left
+        uint256 released = IERC20(NOPAL).balanceOf(strategy);
+        _approveAndRequest(released);
+        uint256 rest = INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy);
+        assertEq(rest, target + released, "pending = resized + re-requested");
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, rest);
+        assertEq(INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy), nopal, "every nOPAL share filled");
+
+        // ── 8. one claim for all of it, floored at maxWithdraw
+        uint256 claimQuote = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        _exec1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, claimQuote);
+        uint256 usdc = IERC20(ARC_USDC).balanceOf(strategy);
+        console2.log("USDC claimed / maxWithdraw quote:", usdc, claimQuote);
+        assertEq(usdc, claimQuote, "claim paid the quote");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), 0, "Nest position closed");
+        assertApproxEqAbs(usdc, nav, 2, "the claim realised the published NAV");
+
+        // ── 9. the LP is fulfilled at the published PPS and withdraws
+        vm.prank(manager);
+        IArcStrategyRedeem(strategy).fulfillRedeemRequests(_one(lp), _one(owed));
+        vm.prank(lp);
+        IERC4626(superVault).withdraw(owed, lp, lp);
+        console2.log("LP deposited / withdrew (USDC):", LP_DEPOSIT, owed);
+        assertEq(IERC20(ARC_USDC).balanceOf(lp), owed, "LP paid");
+        assertGt(owed, LP_DEPOSIT, "with the nOPAL yield");
+        assertEq(IERC20(superVault).totalSupply(), 0, "every share burned");
+        // what stays is the PPS truncation, owned by no share
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), usdc - owed, "the strategy keeps only the truncation");
+        assertLe(usdc - owed, _ppsRoundingBound(shares), "bounded by supply / PPS precision");
+    }
+
+    /// @notice The deposit hook chained after a claim: proceeds from an exit go straight back into nOPAL in one
+    ///         call, sized by the claim (usePrevHookAmount), with a second LP joining at the published PPS.
+    function test_FullFlow_TwoLps_ClaimChainedIntoRedeposit() public {
+        _registerNestHooks();
+
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+
+        _markNopal(YIELD_BPS);
+        _publishNavPps();
+
+        // a second LP joins at the published PPS
+        address lp2 = makeAddr("nestLp2");
+        uint256 lp2Shares = _lpDeposit(lp2, LP_DEPOSIT / 2);
+        assertApproxEqAbs(IERC4626(superVault).convertToAssets(lp2Shares), LP_DEPOSIT / 2, 1, "priced at PPS");
+
+        // half of the nOPAL is exited and filled; the claim is chained into a fresh Nest deposit with lp2's USDC
+        uint256 half = nopal / 2;
+        _approveAndRequest(half);
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, half);
+        uint256 claimQuote = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        uint256 idleBefore = IERC20(ARC_USDC).balanceOf(strategy);
+        {
+            address[] memory hooks = new address[](2);
+            hooks[0] = REDEEM_HOOK;
+            hooks[1] = NEST_DEPOSIT_HOOK;
+            bytes[] memory datas = new bytes[](2);
+            datas[0] = _redeemData(half);
+            datas[1] = _depositDataChained(_signedAttestation());
+            uint256[] memory idx = new uint256[](2);
+            idx[0] = LEAF_REDEEM;
+            idx[1] = LEAF_DEPOSIT;
+            uint256[] memory floors = new uint256[](2);
+            floors[0] = claimQuote;
+            floors[1] = INestQuote(NEST_VAULT).previewDeposit(claimQuote);
+            vm.prank(manager);
+            IArcSuperVaultStrategy(strategy).executeHooks(_args(hooks, datas, idx, floors));
+        }
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), idleBefore, "exactly the claim was redeposited");
+        assertGt(IERC20(NOPAL).balanceOf(strategy), half, "nOPAL back above the unexited half");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), 0, "nothing left claimable");
+
+        // NAV still covers both LPs at the published PPS
+        uint256 supply = IERC20(superVault).totalSupply();
+        uint256 owed = _theoreticalAssets(supply);
+        uint256 navNow = _nav();
+        console2.log("NAV / supply x PPS (USDC):", navNow, owed);
+        assertGe(navNow + 3, owed, "NAV covers both LPs at the published PPS");
+        assertLe(navNow - owed, _ppsRoundingBound(supply) + 3, "short only by the PPS truncation");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev The pending governance step, replayed by the live GOVERNOR_ROLE holder
+    function _registerNestHooks() internal {
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertTrue(gov.hasRole(keccak256("GOVERNOR_ROLE"), GOVERNOR_ROLE_HOLDER), "role holder drift");
+        vm.startPrank(GOVERNOR_ROLE_HOLDER);
+        gov.registerHook(NEST_DEPOSIT_HOOK);
+        gov.registerHook(NEST_UPDATE_HOOK);
+        vm.stopPrank();
+        assertTrue(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook registered");
+        assertTrue(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook registered");
+    }
+
+    /// @dev On-chain runtime == locked `deployedBytecode`, the immutable words masked; each holds `subType`
+    function _assertLockedCode(address hook, string memory name, bytes32 subType) internal view {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/script/locked-bytecode/", name, ".json"));
+        bytes memory locked = vm.parseJsonBytes(json, ".deployedBytecode.object");
+        bytes memory live = hook.code;
+        assertEq(live.length, locked.length, string.concat(name, ": code size"));
+
+        string[] memory ids = vm.parseJsonKeys(json, ".deployedBytecode.immutableReferences");
+        assertEq(ids.length, 1, string.concat(name, ": one immutable (SUB_TYPE)"));
+        string memory refs = string.concat(".deployedBytecode.immutableReferences.", ids[0]);
+        uint256 n;
+        while (vm.keyExistsJson(json, string.concat(refs, "[", vm.toString(n), "]"))) {
+            ++n;
+        }
+        assertEq(n, 2, string.concat(name, ": SUB_TYPE read in two places"));
+        for (uint256 i; i < n; ++i) {
+            bytes32 word;
+            uint256 at = vm.parseJsonUint(json, string.concat(refs, "[", vm.toString(i), "].start"));
+            assertEq(vm.parseJsonUint(json, string.concat(refs, "[", vm.toString(i), "].length")), 32, "word");
+            assembly {
+                word := mload(add(add(live, 32), at))
+                mstore(add(add(live, 32), at), 0)
+            }
+            assertEq(word, subType, string.concat(name, ": immutable is the subtype"));
+        }
+        assertEq(keccak256(live), keccak256(locked), string.concat(name, ": code == locked bytecode"));
+        assertEq(IBaseHookView(hook).subtype(), subType, string.concat(name, ": subtype()"));
+    }
+
+    function _lpDeposit(address who, uint256 amount) internal returns (uint256 shares) {
+        deal(ARC_USDC, who, amount);
+        vm.startPrank(who);
+        IERC20(ARC_USDC).approve(superVault, amount);
+        shares = IERC4626(superVault).deposit(amount, who);
+        vm.stopPrank();
+    }
+
+    function _approveAndRequest(uint256 shares) internal {
+        address[] memory hooks = new address[](2);
+        hooks[0] = APPROVE_ERC20_HOOK;
+        hooks[1] = REQUEST_REDEEM_HOOK;
+        bytes[] memory datas = new bytes[](2);
+        datas[0] = abi.encodePacked(bytes32(0), bytes20(0), NOPAL, NEST_VAULT, shares, false);
+        datas[1] = abi.encodePacked(bytes32(0), NEST_VAULT, shares, false);
+        uint256[] memory idx = new uint256[](2);
+        idx[0] = LEAF_APPROVE;
+        idx[1] = LEAF_REQUEST;
+        uint256[] memory floors = new uint256[](2);
+        floors[1] = shares; // out = nOPAL handed to Nest
+        vm.prank(manager);
+        IArcSuperVaultStrategy(strategy).executeHooks(_args(hooks, datas, idx, floors));
+    }
+
+    /// @dev FORK STAND-IN for nOPAL yield: Nest's accountant at `bps` of the current rate
+    function _markNopal(uint256 bps) internal {
+        uint256 rate = INestVault(NEST_VAULT).convertToAssets(1e6);
+        vm.mockCall(
+            NEST_ACCOUNTANT,
+            abi.encodeWithSignature("getRateInQuoteSafe(address)", ARC_USDC),
+            abi.encode(rate * bps / 10_000)
+        );
+        assertEq(INestVault(NEST_VAULT).convertToAssets(1e6), rate * bps / 10_000, "mark applied");
+    }
+
+    /// @dev Strategy NAV in USDC: idle + nOPAL held and pending at Nest's rate + claimable assets
+    function _nav() internal view returns (uint256) {
+        uint256 nopalShares =
+            IERC20(NOPAL).balanceOf(strategy) + INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy);
+        return IERC20(ARC_USDC).balanceOf(strategy) + INestVault(NEST_VAULT).convertToAssets(nopalShares)
+            + INestVault(NEST_VAULT).maxWithdraw(strategy);
+    }
+
+    /// @dev The validators' update: PPS = NAV / supply
+    function _publishNavPps() internal returns (uint256 nav) {
+        nav = _nav();
+        uint256 precision = 10 ** IERC20Metadata(superVault).decimals();
+        _forwardPps(nav.mulDiv(precision, IERC20(superVault).totalSupply()));
+    }
+
+    /// @dev Most a stored PPS can lose to truncation over `shares`: one PPS unit per share precision
+    function _ppsRoundingBound(uint256 shares) internal view returns (uint256) {
+        return shares.mulDiv(1, 10 ** IERC20Metadata(superVault).decimals(), Math.Rounding.Ceil);
+    }
+
+    function _theoreticalAssets(uint256 shares) internal view returns (uint256) {
+        uint256 precision = 10 ** IERC20Metadata(superVault).decimals();
+        return shares.mulDiv(IArcStrategyRedeem(strategy).getStoredPPS(), precision);
+    }
+
+    /// @dev Replays the validator network's PPS update from the live PPS oracle address
+    function _forwardPps(uint256 pps) internal {
+        IArcAggregatorPps agg = IArcAggregatorPps(SV_AGGREGATOR);
+        if (agg.getLastUpdateTimestamp(strategy) >= block.timestamp) vm.warp(block.timestamp + 1);
+        address ppsOracle = IArcGovernorPpsOracle(SV_GOVERNOR).getActivePPSOracle();
+        uint256[] memory t = new uint256[](1);
+        t[0] = block.timestamp;
+        vm.prank(ppsOracle);
+        agg.forwardPPS(
+            IArcAggregatorPps.ForwardPPSArgs({
+                strategies: _one(strategy), ppss: _one(pps), timestamps: t, updateAuthority: ppsOracle
+            })
+        );
+        assertEq(agg.getPPS(strategy), pps, "PPS stored");
+        assertFalse(agg.isPPSStale(strategy), "PPS fresh");
+    }
+
+    function _refreshPps() internal {
+        _forwardPps(IArcAggregatorPps(SV_AGGREGATOR).getPPS(strategy));
+    }
+
+    function _registerTestAttester() internal {
+        (attester, attesterKey) = makeAddrAndKey("forkOnlyNestAttester");
+        IPredicateRegistryLike registry = IPredicateRegistryLike(PREDICATE_REGISTRY);
+        vm.prank(registry.owner());
+        registry.registerAttester(attester);
+        assertTrue(registry.isAttesterRegistered(attester), "test attester registered");
+    }
+
+    /// @dev A USDC SuperVault through the live aggregator; the Nest leaves through propose / timelock / execute
+    function _createVaultAndRoot() internal {
+        (superVault, strategy,) = IArcSuperVaultAggregator(SV_AGGREGATOR)
+            .createVault(
+                IArcSuperVaultAggregator.VaultCreationParams({
+                    asset: ARC_USDC,
+                    name: "Nest Deployed Hooks Fork",
+                    symbol: "svNEST",
+                    mainManager: manager,
+                    secondaryManagers: new address[](0),
+                    minUpdateInterval: 0,
+                    maxStaleness: IArcGovernorRegistry(SV_GOVERNOR).getMinStaleness() * 1000,
+                    feeConfig: IArcSuperVaultAggregator.FeeConfig({
+                            performanceFeeBps: 0, managementFeeBps: 0, recipient: makeAddr("nestFees")
+                        })
+                })
+            );
+
+        leaves.push(_leaf(NEST_DEPOSIT_HOOK, abi.encodePacked(NEST_VAULT, NEST_COMPLIANCE_PROXY, ARC_USDC, address(0))));
+        leaves.push(_leaf(APPROVE_ERC20_HOOK, abi.encodePacked(NOPAL, NEST_VAULT)));
+        leaves.push(_leaf(REQUEST_REDEEM_HOOK, abi.encodePacked(NEST_VAULT)));
+        leaves.push(_leaf(NEST_UPDATE_HOOK, abi.encodePacked(NEST_VAULT)));
+        leaves.push(_leaf(REDEEM_HOOK, abi.encodePacked(NEST_VAULT)));
+
+        IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
+        bytes32 root = _root(leaves);
+        vm.prank(manager);
+        agg.proposeStrategyHooksRoot(strategy, root);
+        vm.warp(block.timestamp + agg.getHooksRootUpdateTimelock() + 1);
+        agg.executeStrategyHooksRootUpdate(strategy);
+        assertEq(agg.getStrategyHooksRoot(strategy), root, "root installed");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                CALLDATA
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev A Nest attestation for the Strategy, signed by the registered test attester, valid for one hour
+    function _signedAttestation() internal returns (bytes memory) {
+        uint256 expiration = block.timestamp + 1 hours;
+        string memory uuid = string.concat("nest-deployed-", vm.toString(++attestationNonce));
+        IPredicateRegistryLike registry = IPredicateRegistryLike(PREDICATE_REGISTRY);
+        bytes32 digest = registry.hashStatementWithExpiry(
+            IPredicateRegistryLike.Statement({
+                uuid: uuid,
+                msgSender: strategy,
+                target: PREDICATE_GATE,
+                msgValue: 0,
+                encodedSigAndArgs: hex"d0e30db0",
+                policy: registry.getPolicyID(PREDICATE_GATE),
+                expiration: expiration
+            })
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterKey, digest);
+        return abi.encode(
+            Attestation({
+                uuid: uuid, expiration: expiration, attester: attester, signature: abi.encodePacked(r, s, v)
+            })
+        );
+    }
+
+    function _depositData(uint256 amount, bytes memory blob) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            UNUSED_ORACLE_ID, NEST_VAULT, NEST_COMPLIANCE_PROXY, ARC_USDC, address(0), amount, false, blob.length, blob
+        );
+    }
+
+    /// @dev Amount taken from the previous hook's out amount (usePrevHookAmount)
+    function _depositDataChained(bytes memory blob) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            UNUSED_ORACLE_ID,
+            NEST_VAULT,
+            NEST_COMPLIANCE_PROXY,
+            ARC_USDC,
+            address(0),
+            uint256(0),
+            true,
+            blob.length,
+            blob
+        );
+    }
+
+    /// @dev UpdateRedeemNestVaultHook: placeholder, vault, newPending, expectedPending, expectedClaimable
+    function _updateData(
+        uint256 newPending,
+        uint256 expPending,
+        uint256 expClaimable
+    )
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(bytes32(0), NEST_VAULT, newPending, expPending, expClaimable);
+    }
+
+    /// @dev Redeem7540VaultHook: oracle id (unused by the strategy), vault, shares, usePrevHookAmount
+    function _redeemData(uint256 shares) internal pure returns (bytes memory) {
+        return abi.encodePacked(UNUSED_ORACLE_ID, NEST_VAULT, shares, false);
+    }
+
+    function _one(address a) internal pure returns (address[] memory arr) {
+        arr = new address[](1);
+        arr[0] = a;
+    }
+
+    function _one(uint256 x) internal pure returns (uint256[] memory arr) {
+        arr = new uint256[](1);
+        arr[0] = x;
+    }
+
+    function _exec1(address hook, bytes memory data, uint256 leafIndex, uint256 minOut) internal {
+        IArcSuperVaultStrategy.ExecuteArgs memory a = _args1(hook, data, leafIndex, minOut);
+        vm.prank(manager);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+    }
+
+    function _args1(
+        address hook,
+        bytes memory data,
+        uint256 leafIndex,
+        uint256 minOut
+    )
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory)
+    {
+        address[] memory hooks = new address[](1);
+        hooks[0] = hook;
+        bytes[] memory datas = new bytes[](1);
+        datas[0] = data;
+        return _args(hooks, datas, _one(leafIndex), _one(minOut));
+    }
+
+    function _args(
+        address[] memory hooks,
+        bytes[] memory datas,
+        uint256[] memory leafIndex,
+        uint256[] memory minOut
+    )
+        internal
+        view
+        returns (IArcSuperVaultStrategy.ExecuteArgs memory a)
+    {
+        a.hooks = hooks;
+        a.hookCalldata = datas;
+        a.expectedAssetsOrSharesOut = minOut;
+        a.globalProofs = new bytes32[][](hooks.length);
+        a.strategyProofs = new bytes32[][](hooks.length);
+        for (uint256 i; i < hooks.length; ++i) {
+            a.globalProofs[i] = new bytes32[](0);
+            a.strategyProofs[i] = _proof(leafIndex[i]);
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 MERKLE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev == SuperVaultAggregator._createLeaf
+    function _leaf(address hook, bytes memory args) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(hook, args))));
+    }
+
+    /// @dev Sorted-pair tree (OpenZeppelin `MerkleProof`); an odd node is carried up unhashed
+    function _root(bytes32[] memory layer) internal pure returns (bytes32) {
+        while (layer.length > 1) {
+            layer = _next(layer);
+        }
+        return layer[0];
+    }
+
+    function _next(bytes32[] memory layer) internal pure returns (bytes32[] memory n) {
+        n = new bytes32[]((layer.length + 1) / 2);
+        for (uint256 i; i < n.length; ++i) {
+            uint256 l = 2 * i;
+            if (l + 1 < layer.length) {
+                (bytes32 a, bytes32 b) = layer[l] < layer[l + 1] ? (layer[l], layer[l + 1]) : (layer[l + 1], layer[l]);
+                n[i] = keccak256(abi.encodePacked(a, b));
+            } else {
+                n[i] = layer[l];
+            }
+        }
+    }
+
+    function _proof(uint256 index) internal view returns (bytes32[] memory proof) {
+        bytes32[] memory layer = leaves;
+        bytes32[] memory buf = new bytes32[](16);
+        uint256 k;
+        while (layer.length > 1) {
+            uint256 sibling = index ^ 1;
+            if (sibling < layer.length) buf[k++] = layer[sibling];
+            layer = _next(layer);
+            index /= 2;
+        }
+        proof = new bytes32[](k);
+        for (uint256 i; i < k; ++i) {
+            proof[i] = buf[i];
+        }
+    }
+}
