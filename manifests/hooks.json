@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-09T10:11:23Z",
+  "generatedAt": "2026-12-17T09:44:28Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -253,12 +253,20 @@
         "sized"
       ],
       "addresses": {
-        "staging": {},
-        "prod": {}
+        "staging": {
+          "5042": "0x143A9105E505e4403BB067a2672ac36d3944B6e1"
+        },
+        "prod": {
+          "5042": "0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24"
+        }
       },
       "availableChains": {
-        "staging": [],
-        "prod": []
+        "staging": [
+          "5042"
+        ],
+        "prod": [
+          "5042"
+        ]
       },
       "amountMeta": [
         {
@@ -3335,12 +3343,20 @@
       ],
       "legSizing": [],
       "addresses": {
-        "staging": {},
-        "prod": {}
+        "staging": {
+          "5042": "0x0BdF3386Ec7028EbB575eD5C74045986c548F2fF"
+        },
+        "prod": {
+          "5042": "0x76a508261872e611850Bc344388e01403045CA9D"
+        }
       },
       "availableChains": {
-        "staging": [],
-        "prod": []
+        "staging": [
+          "5042"
+        ],
+        "prod": [
+          "5042"
+        ]
       },
       "amountMeta": [],
       "sized": false,
