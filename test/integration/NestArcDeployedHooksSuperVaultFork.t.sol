@@ -34,6 +34,38 @@ interface IBaseHookView {
     function hookType() external view returns (ISuperHook.HookType);
 }
 
+/// @dev The deployed SuperVaultStrategy's yield-source registry (v2-periphery ISuperVaultStrategy)
+interface IArcStrategyYieldSources {
+    struct YieldSourceInfo {
+        address sourceAddress;
+        address oracle;
+    }
+
+    /// @dev YieldSourceAction: 0 Add, 1 UpdateOracle, 2 Remove
+    function manageYieldSource(address source, address oracle, uint8 actionType) external;
+    function getYieldSourcesList() external view returns (YieldSourceInfo[] memory);
+    function getYieldSourcesCount() external view returns (uint256);
+}
+
+/// @dev The yield-source oracle surface the PPS pricing reads
+interface IYieldSourceOracleView {
+    function getTVLByOwnerOfShares(address yieldSource, address ownerOfShares) external view returns (uint256);
+    function getPricePerShare(address yieldSource) external view returns (uint256);
+    function getAsyncStateBreakdown(
+        address yieldSource,
+        address ownerOfShares
+    )
+        external
+        view
+        returns (
+            uint256 held,
+            uint256 pendingRedeem,
+            uint256 claimableRedeem,
+            uint256 pendingDeposit,
+            uint256 claimableDeposit
+        );
+}
+
 /// @title NestArcDeployedHooksSuperVaultFork
 /// @author Superform Labs
 /// @notice The Nest hooks AS DEPLOYED on Arc prod, driven through a SuperVault: an LP deposits USDC, the Strategy
@@ -93,6 +125,10 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     address internal constant APPROVE_ERC20_HOOK = 0x1851A98471ADE4a115B6FB7bd42934a200e58d9E;
     address internal constant REQUEST_REDEEM_HOOK = 0x343Cd015339Be39d62d220313654600BbC24cd08;
     address internal constant REDEEM_HOOK = 0xAaBdD86B2cE655422F319C22765e26CfA6873943;
+
+    /// @dev Deployed oracles on Arc prod (script/output/prod/5042/Arc-latest.json)
+    address internal constant ERC7540_ORACLE = 0x24aEEB728814aF79aD57305Bec5E328DC10341a0;
+    address internal constant ERC4626_ORACLE = 0x2412A5d7261995b49D1F3a731F8452641B916994;
 
     address internal constant SV_AGGREGATOR = 0x10AC0b33e1C4501CF3ec1cB1AE51ebfdbd2d4698;
     address internal constant SV_GOVERNOR = 0xB5396ef2bF8CA360cEB4166b77AFb2bed20e74d4;
@@ -321,7 +357,288 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     }
 
     /*//////////////////////////////////////////////////////////////
+                    3. NOPAL YIELD SOURCE: ERC7540 ORACLE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice nOPAL as a SuperVault yield source: the Nest vault is registered with the deployed
+    ///         ERC7540YieldSourceOracle, and the PPS is published from what the oracle reports (idle USDC + the
+    ///         oracle's TVL for every listed yield source, as the pricing service reads it). At every step of the
+    ///         exit the oracle's value matches the strategy's balance sheet, each nOPAL share counted once:
+    ///         held, pending at Nest, or claimable.
+    function test_YieldSource_Erc7540Oracle_ValuesTheStrategyAtEveryStep() public {
+        _registerNestHooks();
+        _addNestYieldSource();
+
+        // ── LP deposit: everything idle, the oracle reports nothing
+        uint256 shares = _lpDeposit(lp, LP_DEPOSIT);
+        _checkpoint("LP deposit (idle USDC)", 0, 0, 0);
+
+        // ── Nest deposit: all held
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        _checkpoint("Nest deposit", nopal, 0, 0);
+
+        // ── a day of yield; the PPS is published from the oracle's value
+        vm.warp(block.timestamp + 1 days);
+        _markNopal(YIELD_BPS);
+        _checkpoint("+0.5% mark", nopal, 0, 0);
+        uint256 nav = _publishOraclePps();
+        assertGt(nav, LP_DEPOSIT, "the oracle sees the yield");
+
+        // ── LP asks for everything; the strategy requests all nOPAL: all pending, still valued
+        vm.prank(lp);
+        ISuperVaultRequest(superVault).requestRedeem(shares, lp, lp);
+        uint256 owed = _theoreticalAssets(shares);
+        _approveAndRequest(nopal);
+        _checkpoint("request (all pending at Nest)", 0, nopal, 0);
+        assertApproxEqAbs(_oracleNav(), nav, 2, "request does not move the NAV");
+
+        // ── 60% fill: pending + claimable
+        uint256 fill1 = nopal * 60 / 100;
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, fill1);
+        _checkpoint("60% fill", 0, nopal - fill1, fill1);
+        assertApproxEqAbs(_oracleNav(), nav, 2, "fill does not move the NAV");
+
+        // ── resize the rest to half: held + pending + claimable
+        uint256 pending = nopal - fill1;
+        uint256 target = pending / 2;
+        _exec1(NEST_UPDATE_HOOK, _updateData(target, pending, fill1), LEAF_UPDATE, pending - target);
+        _checkpoint("resize (half released)", pending - target, target, fill1);
+        assertApproxEqAbs(_oracleNav(), nav, 2, "resize does not move the NAV");
+
+        // ── re-request and fill everything: all claimable
+        _approveAndRequest(pending - target);
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, pending);
+        _checkpoint("full fill (all claimable)", 0, 0, nopal);
+        assertApproxEqAbs(_oracleNav(), nav, 2, "full fill does not move the NAV");
+
+        // ── claim: the value moves from the oracle to idle USDC
+        _exec1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, INestVault(NEST_VAULT).maxWithdraw(strategy));
+        _checkpoint("claim (all idle USDC)", 0, 0, 0);
+        assertEq(_oracleTvl(), 0, "nothing left at Nest");
+        assertApproxEqAbs(_oracleNav(), nav, 2, "the claim realised the oracle's NAV");
+
+        // ── the LP is paid at the oracle-published PPS
+        vm.prank(manager);
+        IArcStrategyRedeem(strategy).fulfillRedeemRequests(_one(lp), _one(owed));
+        vm.prank(lp);
+        IERC4626(superVault).withdraw(owed, lp, lp);
+        assertEq(IERC20(ARC_USDC).balanceOf(lp), owed, "LP paid at the oracle's PPS");
+        assertGt(owed, LP_DEPOSIT, "with the yield");
+        assertLe(IERC20(ARC_USDC).balanceOf(strategy), _ppsRoundingBound(shares), "only the PPS truncation left");
+    }
+
+    /// @notice Why nOPAL needs the 7540 oracle and not the 4626 one: once the strategy has requested a redeem,
+    ///         its nOPAL sits with Nest. The 4626 oracle only reads the strategy's own balance, so it reports zero
+    ///         for a position the 7540 oracle still values in full.
+    function test_YieldSource_Erc4626OracleMissesTheRequestedNopal() public {
+        _registerNestHooks();
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        _approveAndRequest(nopal);
+
+        uint256 v7540 = IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy);
+        assertApproxEqAbs(v7540, INestVault(NEST_VAULT).convertToAssets(nopal), 1, "7540: pending valued");
+
+        try IYieldSourceOracleView(ERC4626_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy) returns (uint256 v) {
+            console2.log("4626 oracle / 7540 oracle after the request:", v, v7540);
+            assertEq(v, 0, "4626: the requested nOPAL is invisible");
+        } catch {
+            console2.log("4626 oracle reverts on the Nest vault; 7540 oracle values it at", v7540);
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
                                 HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev The primary manager lists the Nest vault (not the nOPAL token) with the deployed 7540 oracle
+    function _addNestYieldSource() internal {
+        vm.prank(manager);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NEST_VAULT, ERC7540_ORACLE, 0);
+        IArcStrategyYieldSources.YieldSourceInfo[] memory list =
+            IArcStrategyYieldSources(strategy).getYieldSourcesList();
+        assertEq(list.length, 1, "one yield source");
+        assertEq(list[0].sourceAddress, NEST_VAULT, "the Nest vault");
+        assertEq(list[0].oracle, ERC7540_ORACLE, "with the 7540 oracle");
+    }
+
+    /// @dev Sum of every listed yield source's oracle TVL for the strategy
+    function _oracleTvl() internal view returns (uint256 tvl) {
+        IArcStrategyYieldSources.YieldSourceInfo[] memory list =
+            IArcStrategyYieldSources(strategy).getYieldSourcesList();
+        for (uint256 i; i < list.length; ++i) {
+            tvl += IYieldSourceOracleView(list[i].oracle).getTVLByOwnerOfShares(list[i].sourceAddress, strategy);
+        }
+    }
+
+    /// @dev Strategy NAV as pricing builds it: idle asset + the yield sources' oracle TVL
+    function _oracleNav() internal view returns (uint256) {
+        return IERC20(ARC_USDC).balanceOf(strategy) + _oracleTvl();
+    }
+
+    function _publishOraclePps() internal returns (uint256 nav) {
+        nav = _oracleNav();
+        uint256 precision = 10 ** IERC20Metadata(superVault).decimals();
+        _forwardPps(nav.mulDiv(precision, IERC20(superVault).totalSupply()));
+    }
+
+    /// @dev The oracle's breakdown is in the expected bucket (nOPAL shares valued at Nest's rate), and its total
+    ///      matches the balance sheet built from Nest's own reads
+    function _checkpoint(
+        string memory tag,
+        uint256 heldShares,
+        uint256 pendingShares,
+        uint256 claimableShares
+    )
+        internal
+        view
+    {
+        (uint256 held, uint256 pend, uint256 claim, uint256 pendDep, uint256 claimDep) =
+            IYieldSourceOracleView(ERC7540_ORACLE).getAsyncStateBreakdown(NEST_VAULT, strategy);
+        console2.log(tag);
+        console2.log("  oracle held / pending / claimable (USDC):", held, pend, claim);
+        console2.log("  oracle NAV / balance-sheet NAV:", _oracleNav(), _nav());
+        assertEq(pendDep + claimDep, 0, string.concat(tag, ": Nest deposits are sync"));
+        assertApproxEqAbs(held, INestVault(NEST_VAULT).convertToAssets(heldShares), 1, string.concat(tag, ": held"));
+        assertApproxEqAbs(
+            pend, INestVault(NEST_VAULT).convertToAssets(pendingShares), 1, string.concat(tag, ": pending")
+        );
+        assertApproxEqAbs(
+            claim, INestVault(NEST_VAULT).convertToAssets(claimableShares), 1, string.concat(tag, ": claimable")
+        );
+        assertEq(
+            held + pend + claim,
+            IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy),
+            string.concat(tag, ": TVL == breakdown")
+        );
+        assertApproxEqAbs(_oracleNav(), _nav(), 2, string.concat(tag, ": oracle NAV == balance sheet"));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                  4. THE REAL SETUP: WHICH SOURCE, WHICH ORACLE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice The production listing, as the manager would send it: `manageYieldSource(NestVault, 7540 oracle,
+    ///         Add)` from the primary manager. The listing is refused from anyone else, refused twice, and once in
+    ///         place the oracle prices the vault, values a live position and matches the balance sheet.
+    function test_RealSetup_ListNestVaultWith7540Oracle() public {
+        IArcStrategyYieldSources sv = IArcStrategyYieldSources(strategy);
+        assertEq(sv.getYieldSourcesCount(), 0, "fresh strategy lists nothing");
+
+        // only the primary manager can list
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert();
+        sv.manageYieldSource(NEST_VAULT, ERC7540_ORACLE, 0);
+
+        _addNestYieldSource();
+
+        // listing the same source twice is refused
+        vm.prank(manager);
+        vm.expectRevert(bytes4(keccak256("YIELD_SOURCE_ALREADY_EXISTS()")));
+        sv.manageYieldSource(NEST_VAULT, ERC7540_ORACLE, 0);
+
+        // the oracle prices the vault: 1 nOPAL in USDC, Nest's own rate
+        uint256 pps = IYieldSourceOracleView(ERC7540_ORACLE).getPricePerShare(NEST_VAULT);
+        console2.log("7540 oracle PPS of the Nest vault (USDC per nOPAL, 6 dp):", pps);
+        assertEq(pps, INestVault(NEST_VAULT).convertToAssets(1e6), "PPS == Nest convertToAssets");
+
+        // a live position, valued through the listing
+        _registerNestHooks();
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        _checkpoint("listed vault, nOPAL held", nopal, 0, 0);
+        _approveAndRequest(nopal);
+        _checkpoint("listed vault, nOPAL pending", 0, nopal, 0);
+        assertApproxEqAbs(_oracleNav(), LP_DEPOSIT, 2, "the LP's deposit, valued through the listing");
+    }
+
+    /// @notice Listing the nOPAL TOKEN instead of the vault: the strategy accepts it (it does not check), but
+    ///         the oracle cannot price it. While nOPAL is held the TVL read reverts (no PPS can be published); once
+    ///         it is requested the read succeeds and reports ZERO, so a PPS published then would wipe the
+    ///         position. The fix is Remove + Add with the vault.
+    function test_RealSetup_NopalTokenAsSource_IsWrong_FixedByListingTheVault() public {
+        _registerNestHooks();
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+
+        // the mistake: the share token listed as the yield source
+        vm.prank(manager);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NOPAL, ERC7540_ORACLE, 0);
+
+        // the token is not a vault: no price
+        vm.expectRevert();
+        IYieldSourceOracleView(ERC7540_ORACLE).getPricePerShare(NOPAL);
+
+        // and the position is not valued correctly: while held, then after the request
+        (bool okHeld, uint256 tvlHeld) = _tryTvl(NOPAL);
+        console2.log("token as source, nOPAL held: ok / TVL:", okHeld ? 1 : 0, tvlHeld);
+        _approveAndRequest(nopal);
+        (bool okPending, uint256 tvlPending) = _tryTvl(NOPAL);
+        console2.log("token as source, nOPAL pending: ok / TVL:", okPending ? 1 : 0, tvlPending);
+        uint256 actual = INestVault(NEST_VAULT).convertToAssets(nopal);
+        assertFalse(okHeld, "held: the TVL read reverts (the token has no convertToAssets), pricing fails closed");
+        assertTrue(okPending, "pending: the read succeeds...");
+        assertEq(tvlPending, 0, "...and reports zero for the requested nOPAL");
+        assertGt(actual, 0, "while the strategy holds that much at Nest");
+
+        // the fix: remove the token, list the vault
+        vm.startPrank(manager);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NOPAL, address(0), 2);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NEST_VAULT, ERC7540_ORACLE, 0);
+        vm.stopPrank();
+        IArcStrategyYieldSources.YieldSourceInfo[] memory list =
+            IArcStrategyYieldSources(strategy).getYieldSourcesList();
+        assertEq(list.length, 1, "only the vault listed");
+        assertEq(list[0].sourceAddress, NEST_VAULT, "the vault");
+        _checkpoint("after the fix, nOPAL pending", 0, nopal, 0);
+    }
+
+    /// @notice The vault listed with the 4626 oracle by mistake: fine while nOPAL is held, but the first redeem
+    ///         request makes the position vanish from the NAV (a PPS published then would crash the vault).
+    ///         `UpdateOracle` switches to the 7540 oracle in place.
+    function test_RealSetup_WrongOracle_FixedWithUpdateOracle() public {
+        _registerNestHooks();
+        vm.prank(manager);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NEST_VAULT, ERC4626_ORACLE, 0);
+
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        uint256 navHeld = _nav();
+        console2.log("4626 oracle, nOPAL held: oracle NAV / balance sheet:", _oracleNav(), navHeld);
+
+        _approveAndRequest(nopal);
+        uint256 wrongNav = _oracleNav();
+        console2.log("4626 oracle, nOPAL pending: oracle NAV / balance sheet:", wrongNav, _nav());
+        assertEq(wrongNav, 0, "the requested position is gone from the NAV");
+        assertApproxEqAbs(_nav(), navHeld, 1, "while nothing was lost");
+
+        // the fix, in place
+        vm.prank(manager);
+        IArcStrategyYieldSources(strategy).manageYieldSource(NEST_VAULT, ERC7540_ORACLE, 1);
+        IArcStrategyYieldSources.YieldSourceInfo[] memory list =
+            IArcStrategyYieldSources(strategy).getYieldSourcesList();
+        assertEq(list.length, 1, "still one source");
+        assertEq(list[0].oracle, ERC7540_ORACLE, "now the 7540 oracle");
+        _checkpoint("after UpdateOracle, nOPAL pending", 0, nopal, 0);
+    }
+
+    function _tryTvl(address source) internal view returns (bool ok, uint256 tvl) {
+        try IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(source, strategy) returns (uint256 v) {
+            return (true, v);
+        } catch {
+            return (false, 0);
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             SHARED HELPERS
     //////////////////////////////////////////////////////////////*/
 
     /// @dev The pending governance step, replayed by the live GOVERNOR_ROLE holder
