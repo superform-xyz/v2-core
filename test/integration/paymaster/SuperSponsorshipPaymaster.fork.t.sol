@@ -371,20 +371,19 @@ contract SuperSponsorshipPaymasterForkTest is Test {
         entryPoint.handleOps(ops, payable(bundler));
 
         // 6. Withdraw remaining funds
-        // Note: internal balance slightly exceeds real EP deposit when postOpGasOverhead = 0,
-        // because postOp's actualGasCost doesn't include the postOp gas itself.
-        // Withdraw the actual EP deposit (which is the safe amount).
+        // _postOp debits an upper bound of the EntryPoint charge (postOp gas limit + unused-gas penalty bound +
+        // overhead), so the real deposit always covers the internal balance; the surplus is unallocated.
         address recipient = makeAddr("recipient");
         uint256 epDeposit = entryPoint.balanceOf(address(paymaster));
         uint256 internalBalance = paymaster.getStrategyBudget(strategy1).balance;
 
-        // The internal balance should be >= EP deposit (we undercount gas used)
-        assertTrue(internalBalance >= epDeposit, "Internal balance should be >= EP deposit");
+        assertGe(epDeposit, internalBalance, "EP deposit must back the internal balance");
+        assertEq(paymaster.unallocatedBalance(), epDeposit - internalBalance);
 
         vm.prank(funder);
-        paymaster.withdrawStrategyFunds(strategy1, recipient, epDeposit);
+        paymaster.withdrawStrategyFunds(strategy1, recipient, internalBalance);
 
-        assertEq(recipient.balance, epDeposit);
+        assertEq(recipient.balance, internalBalance);
     }
 
     function test_Fork_E2E_MultiStrategy_Lifecycle() public {

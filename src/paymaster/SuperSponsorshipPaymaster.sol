@@ -29,11 +29,12 @@ import { ISuperVaultAggregator } from "../interfaces/ISuperVaultAggregator.sol";
 /// @dev Accounting model (pre-charge / refund):
 ///      - `_validatePaymasterUserOp` reserves `maxCost` from the strategy balance upfront,
 ///        preventing over-commitment when multiple UserOps target the same strategy in a bundle.
-///      - `_postOp` computes the actual cost (including `postOpGasOverhead`), caps it to
-///        `maxCost`, and refunds the unused portion back to the strategy balance.
-///      - `_postOp` is guaranteed to never revert (the cap ensures no underflow), which is
-///        critical because in ERC-4337 v0.7 a postOp revert still charges the paymaster
-///        deposit without updating internal accounting.
+///      - `_postOp` debits `actualGasCost` plus an upper bound of the gas the EntryPoint charges
+///        after postOp returns (postOp limit, unused-gas penalty bound, `postOpGasOverhead`), caps it
+///        to `maxCost`, and refunds the rest to the strategy balance. A strategy is therefore always
+///        debited at least what its UserOp takes from the shared deposit, whatever gas price it picks.
+///      - If `_postOp` runs out of gas, the EntryPoint rolls its changes back and charges the deposit
+///        without calling it again; the full `maxCost` reserved at validation then stays debited.
 contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponsorshipPaymaster {
     /*//////////////////////////////////////////////////////////////
                               CONSTANTS
@@ -42,13 +43,14 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     bytes32 public constant MANAGER_ROLE = keccak256("MANAGER_ROLE");
 
     // deployment version
-    uint256 public constant VERSION = 7;
+    uint256 public constant VERSION = 8;
 
-    /// @notice Default UserOp gas limit cap when strategy has no explicit maxSingleOpCost.
-    ///         Prevents inflated gas limit attacks. Enforced by checking that
-    ///         maxCost <= DEFAULT_MAX_GAS * maxFeePerGas (covers all gas fields).
-    ///         Managers can override per strategy by setting maxSingleOpCost to a non-zero value.
-    uint256 public constant DEFAULT_MAX_GAS = 4_000_000;
+    /// @notice Initial value of `maxGasPerOp`, the UserOp gas cap applied when a strategy has no explicit
+    ///         maxSingleOpCost. 3M covers keeper ops (mainnet keepers use < 1.1M in total limits) with headroom.
+    uint256 public constant DEFAULT_MAX_GAS = 3_000_000;
+
+    /// @notice Upper bound for `setMaxGasPerOp`, so a compromised admin cannot lift the cap arbitrarily.
+    uint256 public constant MAX_GAS_PER_OP_LIMIT = 15_000_000;
 
     /// @notice Canonical SuperVaultExecutor address, identical on every chain (CREATE2).
     ///         Applied automatically the first time a strategy is funded, unless a manager has
@@ -63,16 +65,22 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     ///         Layout: [0:4] selector, [4:36] strategy address
     uint256 internal constant MIN_CALLDATA_LENGTH = 36;
 
-    /// @notice Offset into paymasterAndData where the strategy address begins.
+    /// @notice Offsets into paymasterAndData.
     ///         Layout: [0:20] paymaster, [20:36] verificationGasLimit, [36:52] postOpGasLimit, [52:72] strategy
+    uint256 internal constant PAYMASTER_VERIFICATION_GAS_OFFSET = 20;
+    uint256 internal constant PAYMASTER_POST_OP_GAS_OFFSET = 36;
     uint256 internal constant STRATEGY_DATA_OFFSET = 52;
 
-    /// @notice Minimum gas overhead to compensate for postOp gas not included in actualGasCost.
-    ///         The ERC-4337 EntryPoint charges the paymaster for postOp execution gas, but the
-    ///         `actualGasCost` parameter passed to `_postOp` excludes it. Without this minimum,
-    ///         every UserOp would under-debit by ~40-60k gas units, causing `totalAllocated` to
-    ///         drift above the real EntryPoint deposit over time.
-    uint256 public constant MIN_POST_OP_OVERHEAD = 40_000;
+    /// @notice EntryPoint v0.7 charges this percentage of unused execution gas
+    ///         (`callGasLimit + paymasterPostOpGasLimit - executionGasUsed`) after `postOp` returns.
+    uint256 internal constant UNUSED_GAS_PENALTY_PERCENT = 10;
+
+    /// @notice Minimum slack, in gas units, for the EntryPoint's own bookkeeping around the postOp call
+    ///         (call overhead, context copy, event emission) that no UserOp gas limit bounds. The postOp call
+    ///         itself is covered by `paymasterPostOpGasLimit`; the sender-inflatable part of the bookkeeping
+    ///         (memory expansion) is ~1.5k even with 1 MB of callData, and the bound holds with zero slack in
+    ///         the fuzz suite, so 10k is a conservative floor.
+    uint256 public constant MIN_POST_OP_OVERHEAD = 10_000;
 
     /// @notice Maximum allowed gas overhead to prevent a compromised admin from setting an
     ///         astronomically high value that would cause every _postOp to cap at maxCost.
@@ -96,18 +104,19 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     /// @notice Sum of all strategy balances
     uint256 public totalAllocated;
 
-    /// @notice Gas units added to actualGasCost in postOp to account for postOp execution cost.
-    /// @dev The ERC-4337 v0.7 EntryPoint charges the full gas cost (including postOp execution)
-    ///      from the paymaster deposit, but the `actualGasCost` parameter passed to `_postOp`
-    ///      does NOT include the gas consumed by postOp itself (see BasePaymaster.sol:94:
-    ///      "actualGasCost - Actual gas used so far (without this postOp call)").
-    ///      This overhead parameter compensates for that gap. Additionally, ERC-4337 v0.7 imposes
-    ///      a 10% penalty on unused gas (when unused >= 40,000 units) that is also not included
-    ///      in actualGasCost. Setting this value appropriately minimizes accounting drift.
+    /// @notice Gas units of EntryPoint bookkeeping slack added on top of the bounded postOp charge.
+    /// @dev `_postOp` debits an upper bound of everything the EntryPoint charges after it returns:
+    ///      the full `paymasterPostOpGasLimit`, the unused-gas penalty bound, and this slack. See
+    ///      `_maxUntrackedGas`.
     uint256 public postOpGasOverhead;
 
     /// @notice Global pause flag
     bool public globalPaused;
+
+    /// @notice Admin-set gas cap (sum of all five UserOp gas limits) for strategies without maxSingleOpCost.
+    ///         0 (never set, or reset) means DEFAULT_MAX_GAS applies; read the cap in force via `maxGasPerOp()`.
+    /// @dev Appended after the VERSION 7 layout (slot 7) so existing slots keep their positions.
+    uint256 internal _maxGasPerOp;
 
     /// @notice SuperVaultAggregator used to authorize a strategy's primary manager for self-withdrawal.
     /// @dev Immutable and environment-specific (the aggregator has a different address on staging than prod),
@@ -123,14 +132,7 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     /// @param entryPoint_ The ERC-4337 EntryPoint contract
     /// @param admin_ Initial admin granted DEFAULT_ADMIN_ROLE, FUNDING_ROLE, and MANAGER_ROLE
     /// @param aggregator_ The SuperVaultAggregator that resolves a strategy's primary manager
-    constructor(
-        IEntryPoint entryPoint_,
-        address admin_,
-        address aggregator_
-    )
-        payable
-        BasePaymaster(entryPoint_)
-    {
+    constructor(IEntryPoint entryPoint_, address admin_, address aggregator_) payable BasePaymaster(entryPoint_) {
         if (admin_ == address(0)) revert ZERO_ADDRESS();
         if (aggregator_ == address(0)) revert ZERO_ADDRESS();
         _grantRole(DEFAULT_ADMIN_ROLE, admin_);
@@ -293,6 +295,14 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     }
 
     /// @inheritdoc ISuperSponsorshipPaymaster
+    /// @dev `maxGas = 0` resets to DEFAULT_MAX_GAS.
+    function setMaxGasPerOp(uint256 maxGas) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (maxGas > MAX_GAS_PER_OP_LIMIT) revert INVALID_MAX_GAS_PER_OP();
+        _maxGasPerOp = maxGas;
+        emit MaxGasPerOpSet(maxGas);
+    }
+
+    /// @inheritdoc ISuperSponsorshipPaymaster
     function setGlobalPause(bool paused) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (globalPaused == paused) return;
         globalPaused = paused;
@@ -314,26 +324,11 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     }
 
     /// @inheritdoc ISuperSponsorshipPaymaster
-    /// @dev Under normal operation, the EntryPoint deposit can drift below `totalAllocated` due to
-    ///      three compounding factors in ERC-4337 v0.7:
-    ///
-    ///      1. **postOp gas exclusion**: The `actualGasCost` passed to `_postOp` by the EntryPoint
-    ///         does NOT include the gas consumed by `_postOp` itself. The EntryPoint charges the
-    ///         full cost (including postOp execution) from the paymaster deposit, but our internal
-    ///         accounting only sees `actualGasCost`. The `postOpGasOverhead` parameter mitigates
-    ///         this, but may not perfectly match actual postOp gas usage across different chains
-    ///         and EVM upgrades.
-    ///
-    ///      2. **Unused gas penalty**: ERC-4337 v0.7 imposes a 10% penalty on unused gas (when
-    ///         unused gas >= 40,000 units). This penalty is charged from the paymaster deposit but
-    ///         is NOT included in `actualGasCost`, creating invisible drift per UserOp.
-    ///
-    ///      3. **totalCost capping**: When `_postOp` caps `totalCost` to `maxCost` (to prevent
-    ///         postOp reverts that would cause untracked deposit drain), the actual EntryPoint
-    ///         charge may exceed what we debit internally.
-    ///
-    ///      Over many UserOps, these factors cause `totalAllocated` to exceed the real EntryPoint
-    ///      deposit. This function corrects drift by snapping `totalAllocated` down to the actual
+    /// @dev `_postOp` debits an upper bound of the EntryPoint charge, so UserOps can only leave the
+    ///      deposit ABOVE `totalAllocated` (the over-debit becomes unallocated balance that
+    ///      FUNDING_ROLE can credit back). The deposit can still fall below `totalAllocated` through
+    ///      out-of-band paths (e.g. a pre-v8 deployment's history, or EntryPoint behaviour changes).
+    ///      This function corrects such drift by snapping `totalAllocated` down to the actual
     ///      deposit value and auto-pauses the paymaster to prevent UserOps from validating against
     ///      stale budgets.
     ///
@@ -378,6 +373,12 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     //////////////////////////////////////////////////////////////*/
 
     /// @inheritdoc ISuperSponsorshipPaymaster
+    function maxGasPerOp() public view returns (uint256) {
+        uint256 maxGas = _maxGasPerOp;
+        return maxGas == 0 ? DEFAULT_MAX_GAS : maxGas;
+    }
+
+    /// @inheritdoc ISuperSponsorshipPaymaster
     function getStrategyBudget(address strategy) external view returns (StrategyBudget memory) {
         return _budgets[strategy];
     }
@@ -402,7 +403,8 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     ///      any execution). The excess is refunded in `_postOp` after the actual cost is known.
     function _validatePaymasterUserOp(
         PackedUserOperation calldata userOp,
-        bytes32 /* userOpHash */,
+        bytes32,
+        /* userOpHash */
         uint256 maxCost
     )
         internal
@@ -412,8 +414,7 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
     {
         if (globalPaused) revert GLOBAL_PAUSED();
 
-        address strategy =
-            address(bytes20(userOp.paymasterAndData[STRATEGY_DATA_OFFSET:STRATEGY_DATA_OFFSET + 20]));
+        address strategy = address(bytes20(userOp.paymasterAndData[STRATEGY_DATA_OFFSET:STRATEGY_DATA_OFFSET + 20]));
 
         // Sender restriction: per-strategy sender must be set (default-deny).
         // Strategies without an allowedSender reject all UserOps.
@@ -436,14 +437,14 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
 
         if (budget.paused) revert STRATEGY_PAUSED();
 
-        // Gas cap: use per-strategy maxSingleOpCost if set, otherwise enforce DEFAULT_MAX_GAS
+        // Gas cap: use per-strategy maxSingleOpCost if set, otherwise enforce maxGasPerOp
         // on the total gas budget. maxCost = totalGas * maxFeePerGas (computed by EntryPoint),
-        // so checking maxCost <= DEFAULT_MAX_GAS * maxFeePerGas covers all five gas fields.
+        // so checking maxCost <= maxGasPerOp * maxFeePerGas covers all five gas fields.
         if (budget.maxSingleOpCost != 0) {
             if (maxCost > budget.maxSingleOpCost) revert EXCEEDS_SINGLE_OP_CAP();
         } else {
             uint128 maxFeePerGas = uint128(uint256(userOp.gasFees));
-            if (maxCost > uint256(DEFAULT_MAX_GAS) * uint256(maxFeePerGas)) revert EXCEEDS_SINGLE_OP_CAP();
+            if (maxCost > maxGasPerOp() * uint256(maxFeePerGas)) revert EXCEEDS_SINGLE_OP_CAP();
         }
 
         if (budget.balance < maxCost) revert INSUFFICIENT_STRATEGY_BUDGET();
@@ -453,22 +454,62 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
         budget.balance -= maxCost;
         totalAllocated -= maxCost;
 
-        return (abi.encode(strategy, maxCost), 0);
+        // Gas limits `_postOp` needs to bound what the EntryPoint charges after it returns.
+        uint256 postOpGasLimit =
+            uint128(bytes16(userOp.paymasterAndData[PAYMASTER_POST_OP_GAS_OFFSET:STRATEGY_DATA_OFFSET]));
+        uint256 executionGasLimit = uint128(uint256(userOp.accountGasLimits)) + postOpGasLimit;
+        // AA26 / AA36 cap account and paymaster validation at their limits, so preOpGas exceeds this
+        // only by a few hundred gas of unmeasured EntryPoint glue around the paymaster call (fixed:
+        // our context has a constant size). That excess moves the penalty bound by a tenth of itself,
+        // far less than the postOp gas the bound already over-counts (it ignores the ~28k postOp
+        // usage when sizing the penalty) and the `postOpGasOverhead` slack.
+        uint256 preOpGasLimit = userOp.preVerificationGas + uint128(bytes16(userOp.accountGasLimits))
+            + uint128(bytes16(userOp.paymasterAndData[PAYMASTER_VERIFICATION_GAS_OFFSET:PAYMASTER_POST_OP_GAS_OFFSET]));
+
+        return (abi.encode(strategy, maxCost, executionGasLimit, postOpGasLimit, preOpGasLimit), 0);
     }
 
-    /// @dev Debits the actual gas cost from the strategy's budget and refunds the excess.
+    /// @dev Upper bound, in gas units, of what the EntryPoint v0.7 charges the deposit AFTER the
+    ///      `actualGasCost` it hands to `postOp`:
+    ///        - the postOp call itself: at most `postOpGasLimit` (the EntryPoint caps the call);
+    ///        - the unused-gas penalty: 10% of `executionGasLimit - executionGasUsed`, where
+    ///          executionGasUsed >= gasSoFar - preOpGas >= gasSoFar - preOpGasLimit;
+    ///        - EntryPoint bookkeeping around the call: `postOpGasOverhead`.
+    ///      Debiting this bound (not an estimate) keeps the strategy's debit >= the real charge.
+    function _maxUntrackedGas(
+        uint256 actualGasCost,
+        uint256 feePerGas,
+        uint256 executionGasLimit,
+        uint256 postOpGasLimit,
+        uint256 preOpGasLimit
+    )
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 gasSoFar = actualGasCost / feePerGas;
+        uint256 executionGasUsedMin = gasSoFar > preOpGasLimit ? gasSoFar - preOpGasLimit : 0;
+        uint256 unusedGasMax = executionGasLimit > executionGasUsedMin ? executionGasLimit - executionGasUsedMin : 0;
+        // Round the penalty up so integer division never under-counts.
+        uint256 penaltyMax = (unusedGasMax * UNUSED_GAS_PENALTY_PERCENT + 99) / 100;
+        return postOpGasLimit + penaltyMax + postOpGasOverhead;
+    }
+
+    /// @dev Debits the gas cost from the strategy's budget and refunds the excess.
     ///
-    ///      The actual cost includes `postOpGasOverhead` to compensate for gas consumed by this
-    ///      postOp call that the EntryPoint does not include in `actualGasCost`.
+    ///      The debit is `actualGasCost` plus an upper bound of the gas the EntryPoint charges after
+    ///      this call returns (`_maxUntrackedGas`), so a strategy always pays at least what its
+    ///      UserOp costs the shared deposit.
     ///
-    ///      CRITICAL: `totalCost` is capped to `maxCost` to guarantee this function never reverts.
-    ///      In ERC-4337 v0.7, if postOp reverts, the EntryPoint still charges the paymaster deposit
-    ///      but does NOT retry postOp (the `postOpReverted` mode is never used — see
-    ///      BasePaymaster.sol:92). This would cause untracked deposit drain where the EntryPoint
-    ///      deposit decreases but internal accounting (`totalAllocated`, strategy balances) is
-    ///      never updated. The cap prevents this scenario entirely.
+    ///      `totalCost` is capped to `maxCost` so this function never reverts on underflow. The cap never
+    ///      under-debits: on every path the EntryPoint charges at most the prefund, which is `maxCost`.
+    ///      If this call reverts anyway (out of gas: size `paymasterPostOpGasLimit` for the first debit of a
+    ///      strategy, ~22k of which is a fresh `totalDebited` slot), the EntryPoint undoes it and settles
+    ///      the op under `postOpReverted` without calling postOp again; the full `maxCost` pre-charge
+    ///      stays debited, which over-debits the strategy but never the shared deposit.
     function _postOp(
-        PostOpMode /* mode */,
+        PostOpMode,
+        /* mode */
         bytes calldata context,
         uint256 actualGasCost,
         uint256 actualUserOpFeePerGas
@@ -477,11 +518,18 @@ contract SuperSponsorshipPaymaster is BasePaymaster, AccessControl, ISuperSponso
         virtual
         override
     {
-        (address strategy, uint256 maxCost) = abi.decode(context, (address, uint256));
+        (address strategy, uint256 maxCost, uint256 executionGasLimit, uint256 postOpGasLimit, uint256 preOpGasLimit) =
+            abi.decode(context, (address, uint256, uint256, uint256, uint256));
 
-        uint256 totalCost = actualGasCost + (postOpGasOverhead * actualUserOpFeePerGas);
+        uint256 totalCost = actualGasCost;
+        if (actualUserOpFeePerGas != 0) {
+            totalCost += _maxUntrackedGas(
+                actualGasCost, actualUserOpFeePerGas, executionGasLimit, postOpGasLimit, preOpGasLimit
+            ) * actualUserOpFeePerGas;
+        }
 
         // Cap totalCost to maxCost to prevent underflow. _postOp must never revert.
+        // The cap never under-debits: the EntryPoint charges at most the prefund, which is maxCost.
         if (totalCost > maxCost) {
             totalCost = maxCost;
         }
