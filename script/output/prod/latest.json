@@ -191,6 +191,7 @@
         "ApproveAndCCTPSendHook": "0xAeE5195ec226cFC57FfF1841E270de2172470FfF",
         "ApproveAndDeposit4626VaultHook": "0xba687c9D5113a3B2692fd87b0F389dD5fF402808",
         "ApproveAndDeposit5115VaultHook": "0x4493313127E784420e4A69893e48F15BA78b858F",
+        "ApproveAndDepositNestVaultHook": "0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24",
         "ApproveAndRelaySendFundsAndExecuteOnDstHook": "0xAB079057e27DE6c58f04B9Ebccd3685FF6B4c45C",
         "ApproveAndRequestDeposit7540VaultHook": "0x3D40479c9c9B9f12FC3E08625E13A72AFe27c435",
         "ApproveAndStargateSendHook": "0xB47aE8678384F482559eF6eEF296F9F9822D8BC3",
@@ -281,6 +282,7 @@
         "TransferHook": "0x2a2CD39c1b72f85F291d06BD02f1f4CB2de5081A",
         "UniV3CLPRegistry": "0xB9E1fdE89988D667e2161E29C3a74FC06646F822",
         "UniV3CLPYieldSourceOracle": "0x779bceBF0161Ed88Aba07C561248650301C97a77",
+        "UpdateRedeemNestVaultHook": "0x76a508261872e611850Bc344388e01403045CA9D",
         "Withdraw7540VaultHook": "0xdd4d3e33a2231f4062E1c7df0991BaE09b069E4e",
         "WithdrawWithId7540VaultHook": "0xE03A772E17a8383103Ecd743D1167ACA48f50Bd2",
         "YoYieldSourceOracle": "0x125d43f5F35c032a45aaD41EBE344d5c65D626D4"
@@ -1066,7 +1068,8 @@
         "Withdraw7540VaultHook": "0xdd4d3e33a2231f4062E1c7df0991BaE09b069E4e",
         "WithdrawWithId7540VaultHook": "0xE03A772E17a8383103Ecd743D1167ACA48f50Bd2",
         "WrappedNativeHook": "0x49e652fA641bc0f696F7e32063569f4AD4FbB5Db",
-        "YoYieldSourceOracle": "0x125d43f5F35c032a45aaD41EBE344d5c65D626D4"
+        "YoYieldSourceOracle": "0x125d43f5F35c032a45aaD41EBE344d5c65D626D4",
+        "SuperformFoundationVesting": "0x91D239Ad4CdEBB6e8F515e1aa79a2D3D0B3084B8"
       }
     },
     "Flare": {
@@ -2670,5 +2673,5 @@
       }
     }
   },
-  "updated_at": "2026-12-07T03:03:24Z"
+  "updated_at": "2026-12-17T09:26:33Z"
 }
