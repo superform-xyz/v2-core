@@ -28,7 +28,7 @@ contract CCIPRouterConfigHarness is DeployV2OtherHooks {
 ///         constructor immutable) is a live CCIP Router 1.2.0 with a wrapped native token, and supports a lane to every
 ///         other enabled chain
 /// @dev Forks run at the latest block on purpose: this checks that the configured routers are valid NOW, and fails as
-///      soon as Chainlink retires a router or a lane. Unset RPC env vars fall back to public RPCs.
+///      soon as Chainlink retires a router or a lane. An unset or unreachable RPC env var falls back to a public RPC.
 contract CCIPRouterConfigFork is Test {
     uint256 internal constant ENV_PROD = 0;
 
@@ -59,7 +59,7 @@ contract CCIPRouterConfigFork is Test {
 
         for (uint256 i; i < chains.length; ++i) {
             ChainCase memory c = chains[i];
-            vm.createSelectFork(vm.envOr(c.rpcEnv, c.publicRpc));
+            _selectFork(c);
             assertEq(block.chainid, c.chainId, string.concat(c.name, ": RPC is the right chain"));
 
             ICCIPRouterView router = ICCIPRouterView(routers[i]);
@@ -74,6 +74,21 @@ contract CCIPRouterConfigFork is Test {
                     string.concat(c.name, " -> ", chains[j].name, ": lane supported")
                 );
             }
+        }
+    }
+
+    /// @dev Forks the chain through the configured RPC and falls back to the public one when that endpoint cannot be
+    ///      reached, so a provider outage on one chain does not fail the router check. The chain id assert that
+    ///      follows guards either source.
+    function _selectFork(ChainCase memory c) internal {
+        string memory configured = vm.envOr(c.rpcEnv, string(""));
+        if (bytes(configured).length == 0) {
+            vm.createSelectFork(c.publicRpc);
+            return;
+        }
+        try vm.createSelectFork(configured) returns (uint256) { }
+        catch {
+            vm.createSelectFork(c.publicRpc);
         }
     }
 
