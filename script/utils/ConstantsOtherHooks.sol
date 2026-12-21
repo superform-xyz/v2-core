@@ -45,6 +45,9 @@ abstract contract ConstantsOtherHooks {
     string internal constant APPROVE_AND_DEPOSIT_NEST_VAULT_HOOK_KEY = "ApproveAndDepositNestVaultHook";
     string internal constant UPDATE_REDEEM_NEST_VAULT_HOOK_KEY = "UpdateRedeemNestVaultHook";
 
+    // Chainlink CCIP hook key
+    string internal constant APPROVE_AND_CCIP_SEND_TOKEN_HOOK_KEY = "ApproveAndCCIPSendTokenHook";
+
     // Native Fee Sponsorship keys
     string internal constant NATIVE_FEE_SPONSORSHIP_KEY = "NativeFeeSponsorship";
     string internal constant FETCH_NATIVE_FEE_HOOK_KEY = "FetchNativeFeeHook";

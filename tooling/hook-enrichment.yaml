@@ -156,6 +156,8 @@ compatibleProtocols:
   # CCTP / Circle
   CCTPSendHook: [circle-cctp]
   ApproveAndCCTPSendHook: [circle-cctp]
+  # Chainlink CCIP
+  ApproveAndCCIPSendTokenHook: [chainlink-ccip]
   CircleGatewayWalletHook: [circle-gateway]
   CircleGatewayMinterHook: [circle-gateway]
   CircleGatewayAddDelegateHook: [circle-gateway]

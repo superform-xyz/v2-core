@@ -177,6 +177,14 @@ abstract contract Constants {
     address internal constant EVERLONG_ROUTER_KATANA = 0x42eF97FaE7AD46d98bAf99A0e505b43B7e1C00e9;
     address internal constant EVERLONG_WETH9_KATANA = 0xEE7D8BCFb72bC1880D0Cf19822eB0A2e6577aB62;
 
+    // Chainlink CCIP Router 1.2.0 per chain: approval spender + ccipSend target of ApproveAndCCIPSendTokenHook.
+    // Verified on-chain 2026-12-14 (`typeAndVersion()` == "Router 1.2.0"; chain selectors via `isChainSupported`).
+    address internal constant CCIP_ROUTER_MAINNET = 0x80226fc0Ee2b096224EeAc085Bb9a8cba1146f7D;
+    address internal constant CCIP_ROUTER_BASE = 0x881e3A65B4d4a04dD529061dd0071cf975F58bCD;
+    address internal constant CCIP_ROUTER_ARBITRUM = 0x141fa059441E0ca23ce184B6A78bafD2A517DdE8;
+    address internal constant CCIP_ROUTER_AVALANCHE = 0xF4c7E640EdA248ef95972845a62bdC74237805dB;
+    address internal constant CCIP_ROUTER_GNOSIS = 0x4aAD6071085df840abD9Baf1697d5D5992bDadce;
+
     // Pendle Router addresses per chain
     address internal constant PENDLE_ROUTER_MAINNET = 0x888888888889758F76e7103c6CbF23ABbF58F946;
     address internal constant PENDLE_ROUTER_BASE = 0x888888888889758F76e7103c6CbF23ABbF58F946;
