@@ -611,6 +611,23 @@ generate_constructor_args() {
             fi
             echo "$(cast abi-encode "constructor(address,address,address)" "$everlong_router" "$everlong_weth9" "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE")"
             ;;
+        # ===== Chainlink CCIP: the chain's CCIP Router 1.2.0 (CCIP_ROUTER_* in script/utils/Constants.sol) =====
+        "ApproveAndCCIPSendTokenHook")
+            local ccip_router=""
+            case $chain_id in
+                "1") ccip_router="0x80226fc0Ee2b096224EeAc085Bb9a8cba1146f7D" ;;
+                "8453") ccip_router="0x881e3A65B4d4a04dD529061dd0071cf975F58bCD" ;;
+                "42161") ccip_router="0x141fa059441E0ca23ce184B6A78bafD2A517DdE8" ;;
+                "43114") ccip_router="0xF4c7E640EdA248ef95972845a62bdC74237805dB" ;;
+                "100") ccip_router="0x4aAD6071085df840abD9Baf1697d5D5992bDadce" ;;
+            esac
+            if [ -z "$ccip_router" ]; then
+                echo "CCIP_ROUTER_NOT_CONFIGURED_FOR_CHAIN_$chain_id" >&2
+                echo ""
+                return 1
+            fi
+            echo "$(cast abi-encode "constructor(address)" "$ccip_router")"
+            ;;
         "SwapAlgebraIntegralHook"|"ApproveAndSwapAlgebraIntegralHook")
             local algebra_router=""
             case $chain_id in
@@ -834,6 +851,8 @@ get_contract_source() {
         "ApproveAndSwapSushiSwapHook") echo "src/hooks/swappers/sushiswap/ApproveAndSwapSushiSwapHook.sol" ;;
         "SwapEverlongHook") echo "src/hooks/swappers/everlong/SwapEverlongHook.sol" ;;
         "ApproveAndSwapEverlongHook") echo "src/hooks/swappers/everlong/ApproveAndSwapEverlongHook.sol" ;;
+        # Hooks - Chainlink CCIP
+        "ApproveAndCCIPSendTokenHook") echo "src/hooks/bridges/ccip/ApproveAndCCIPSendTokenHook.sol" ;;
         "SwapAlgebraIntegralHook") echo "src/hooks/swappers/algebra-integral/SwapAlgebraIntegralHook.sol" ;;
         "ApproveAndSwapAlgebraIntegralHook") echo "src/hooks/swappers/algebra-integral/ApproveAndSwapAlgebraIntegralHook.sol" ;;
         "SwapSparkPSMExactInHook") echo "src/hooks/swappers/spark-psm/SwapSparkPSMExactInHook.sol" ;;

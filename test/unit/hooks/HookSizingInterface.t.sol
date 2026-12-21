@@ -191,6 +191,7 @@ import {
 } from "../../../src/hooks/bridges/debridge/DeBridgeSendOrderAndExecuteOnDstHook.sol";
 import { CCTPSendHook } from "../../../src/hooks/bridges/cctp/CCTPSendHook.sol";
 import { ApproveAndCCTPSendHook } from "../../../src/hooks/bridges/cctp/ApproveAndCCTPSendHook.sol";
+import { ApproveAndCCIPSendTokenHook } from "../../../src/hooks/bridges/ccip/ApproveAndCCIPSendTokenHook.sol";
 import { CircleGatewayWalletHook } from "../../../src/hooks/bridges/circle/CircleGatewayWalletHook.sol";
 import { CircleGatewayMinterHook } from "../../../src/hooks/bridges/circle/CircleGatewayMinterHook.sol";
 import { CircleGatewayAddDelegateHook } from "../../../src/hooks/bridges/circle/CircleGatewayAddDelegateHook.sol";
@@ -310,6 +311,7 @@ contract HookSizingInterfaceTest is Helpers {
     DeBridgeSendOrderAndExecuteOnDstHook debridge;
     CCTPSendHook cctp;
     ApproveAndCCTPSendHook approveCctp;
+    ApproveAndCCIPSendTokenHook approveCcip;
     CircleGatewayWalletHook circleGateway;
 
     // Stake (TOKEN)
@@ -472,6 +474,7 @@ contract HookSizingInterfaceTest is Helpers {
         debridge = new DeBridgeSendOrderAndExecuteOnDstHook(DUMMY_SPOKE, DUMMY_VALIDATOR);
         cctp = new CCTPSendHook(DUMMY_SPOKE, DUMMY_VALIDATOR);
         approveCctp = new ApproveAndCCTPSendHook(DUMMY_SPOKE, DUMMY_VALIDATOR);
+        approveCcip = new ApproveAndCCIPSendTokenHook(DUMMY_SPOKE);
         circleGateway = new CircleGatewayWalletHook(DUMMY_SPOKE);
 
         // Stake
@@ -723,6 +726,7 @@ contract HookSizingInterfaceTest is Helpers {
         _assertSingleMeta(debridge.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.TOKEN);
         _assertSingleMeta(cctp.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.TOKEN);
         _assertSingleMeta(approveCctp.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.TOKEN);
+        _assertSingleMeta(approveCcip.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.TOKEN);
         _assertSingleMeta(circleGateway.amountRoles(""), ISuperHookInflowOutflow.Direction.IN, ISuperHookInflowOutflow.Denomination.TOKEN);
     }
 
@@ -1275,6 +1279,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(debridge.supportsInterface(iid));
         assertTrue(cctp.supportsInterface(iid));
         assertTrue(approveCctp.supportsInterface(iid));
+        assertTrue(approveCcip.supportsInterface(iid));
         assertTrue(circleGateway.supportsInterface(iid));
 
         // TOKEN: stake
@@ -1388,6 +1393,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(debridge.supportsInterface(oid));
         assertTrue(cctp.supportsInterface(oid));
         assertTrue(approveCctp.supportsInterface(oid));
+        assertTrue(approveCcip.supportsInterface(oid));
         assertTrue(circleGateway.supportsInterface(oid));
 
         // Stake
@@ -1542,6 +1548,18 @@ contract HookSizingInterfaceTest is Helpers {
         bytes memory data = abi.encodePacked(bytes32(0), address(0), address(0xA), uint256(1e18), bytes32(0));
         bytes memory replaced = approveCctp.replaceCalldataAmounts(data, _singleAmount(8e18));
         assertEq(approveCctp.decodeAmounts(replaced)[0], 8e18);
+    }
+
+    /// @dev CCIP: AMOUNT@72 — 52-byte header + address(token) + uint256(amount) + uint64 + address + uint256 + bool
+    function test_DecodeReplace_Roundtrip_ApproveCCIP() public view {
+        bytes memory data = abi.encodePacked(
+            bytes32(0), address(0), address(0xA), uint256(1e18), uint64(1), address(0xB), uint256(1e15), false
+        );
+        assertEq(approveCcip.decodeAmounts(data)[0], 1e18);
+
+        bytes memory replaced = approveCcip.replaceCalldataAmounts(data, _singleAmount(9e18));
+        assertEq(approveCcip.decodeAmounts(replaced)[0], 9e18);
+        assertEq(keccak256(approveCcip.inspect(replaced)), keccak256(approveCcip.inspect(data)));
     }
 
     /// @dev CircleGateway: AMOUNT@72 — 52-byte header + address + uint256 + bool
@@ -3950,6 +3968,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(bytes(debridge.name()).length > 0, "debridge");
         assertTrue(bytes(cctp.name()).length > 0, "cctp");
         assertTrue(bytes(approveCctp.name()).length > 0, "approveCctp");
+        assertTrue(bytes(approveCcip.name()).length > 0, "approveCcip");
         assertTrue(bytes(circleGateway.name()).length > 0, "circleGateway");
 
         // Stake
@@ -4013,7 +4032,7 @@ contract HookSizingInterfaceTest is Helpers {
 
     /// @dev No two deployed hooks may share the same name
     function test_Name_AllHooks_Unique() public view {
-        string[] memory names = new string[](88);
+        string[] memory names = new string[](89);
         uint256 i = 0;
 
         // Token hooks
@@ -4062,6 +4081,7 @@ contract HookSizingInterfaceTest is Helpers {
         names[i++] = debridge.name();
         names[i++] = cctp.name();
         names[i++] = approveCctp.name();
+        names[i++] = approveCcip.name();
         names[i++] = circleGateway.name();
 
         // Stake
@@ -4122,7 +4142,7 @@ contract HookSizingInterfaceTest is Helpers {
         names[i++] = aaveSupplyAndBorrow.name();
         names[i++] = aaveRepayAndWithdraw.name();
 
-        assertEq(i, 88, "count mismatch");
+        assertEq(i, 89, "count mismatch");
 
         // O(n^2) uniqueness check (acceptable for 83 items)
         for (uint256 a = 0; a < i; a++) {
@@ -4199,6 +4219,7 @@ contract HookSizingInterfaceTest is Helpers {
         assertTrue(bytes(debridge.description()).length > 0, "debridge");
         assertTrue(bytes(cctp.description()).length > 0, "cctp");
         assertTrue(bytes(approveCctp.description()).length > 0, "approveCctp");
+        assertTrue(bytes(approveCcip.description()).length > 0, "approveCcip");
         assertTrue(bytes(circleGateway.description()).length > 0, "circleGateway");
 
         // Stake
@@ -4262,7 +4283,7 @@ contract HookSizingInterfaceTest is Helpers {
 
     /// @dev No two deployed hooks may share the same description
     function test_Description_AllHooks_Unique() public view {
-        string[] memory descs = new string[](88);
+        string[] memory descs = new string[](89);
         uint256 i = 0;
 
         // Token hooks
@@ -4311,6 +4332,7 @@ contract HookSizingInterfaceTest is Helpers {
         descs[i++] = debridge.description();
         descs[i++] = cctp.description();
         descs[i++] = approveCctp.description();
+        descs[i++] = approveCcip.description();
         descs[i++] = circleGateway.description();
 
         // Stake
@@ -4371,7 +4393,7 @@ contract HookSizingInterfaceTest is Helpers {
         descs[i++] = aaveSupplyAndBorrow.description();
         descs[i++] = aaveRepayAndWithdraw.description();
 
-        assertEq(i, 88, "count mismatch");
+        assertEq(i, 89, "count mismatch");
 
         // O(n^2) uniqueness check
         for (uint256 a = 0; a < i; a++) {
@@ -4763,7 +4785,7 @@ contract HookSizingInterfaceTest is Helpers {
 
     /// @notice Returns every hook instantiated in this test contract.
     function _allHooks() internal view returns (ISuperHook[] memory hooks) {
-        hooks = new ISuperHook[](132);
+        hooks = new ISuperHook[](133);
         uint256 i;
         // ── Token (7) ──
         hooks[i++] = ISuperHook(address(transferERC20));
@@ -4809,6 +4831,7 @@ contract HookSizingInterfaceTest is Helpers {
         hooks[i++] = ISuperHook(address(debridge));
         hooks[i++] = ISuperHook(address(cctp));
         hooks[i++] = ISuperHook(address(approveCctp));
+        hooks[i++] = ISuperHook(address(approveCcip));
         hooks[i++] = ISuperHook(address(circleGateway));
         // ── Stake (6) ──
         hooks[i++] = ISuperHook(address(fluidStake));
@@ -4912,7 +4935,7 @@ contract HookSizingInterfaceTest is Helpers {
         hooks[i++] = ISuperHook(address(approveDepositNest));
         hooks[i++] = ISuperHook(address(updateRedeemNest));
 
-        assertEq(i, 132, "allHooks count mismatch - add new hooks here");
+        assertEq(i, 133, "allHooks count mismatch - add new hooks here");
     }
 
     /// @dev CI guardrail: every INFLOW or OUTFLOW hook MUST support both sizing interfaces.

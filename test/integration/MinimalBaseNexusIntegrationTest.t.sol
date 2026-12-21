@@ -52,10 +52,15 @@ abstract contract MinimalBaseNexusIntegrationTest is Helpers, MerkleTreeHelper, 
     address public yieldSourceOracle5115;
     address public yieldSourceOracle7540;
 
+    /// @dev RPC env key of the fork `setUp` selects; override to run the suite on another chain
+    function _forkRpcKey() internal view virtual returns (string memory) {
+        return ETHEREUM_RPC_URL_KEY;
+    }
+
     function setUp() public virtual {
         blockNumber != 0
-            ? vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY), blockNumber)
-            : vm.createSelectFork(vm.envString(ETHEREUM_RPC_URL_KEY));
+            ? vm.createSelectFork(vm.envString(_forkRpcKey()), blockNumber)
+            : vm.createSelectFork(vm.envString(_forkRpcKey()));
         if (blockNumber == ETH_BLOCK) _warpToEthBlockTimestamp();
 
         (signer, signerPrvKey) = makeAddrAndKey("signer");

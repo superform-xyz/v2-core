@@ -165,6 +165,11 @@
     "track": "deprecate->replaceCalldata"
   },
   {
+    "hookKey": "APPROVE_AND_CCIP_SEND_TOKEN_HOOK_KEY",
+    "mode": "replaceCalldata",
+    "pipeMode": "transform"
+  },
+  {
     "hookKey": "APPROVE_AND_CCTP_SEND_HOOK_KEY",
     "mode": "offset",
     "pipeMode": "transform",

@@ -1,6 +1,6 @@
 {
   "$schema": "hook-manifest-v1",
-  "generatedAt": "2026-12-09T10:11:23Z",
+  "generatedAt": "2026-12-14T15:31:15Z",
   "vocabulary": {
     "intents": [
       "deposit",
@@ -7703,6 +7703,46 @@
       "asyncLifecycle": null,
       "compatibleProtocols": [
         "circle-cctp"
+      ]
+    },
+    "ApproveAndCCIPSendTokenHook": {
+      "name": "Approve and CCIP Send Token",
+      "description": "Approves and bridges an ERC-20 to a fixed receiver via Chainlink CCIP",
+      "hookType": "NONACCOUNTING",
+      "subtype": "BRIDGE",
+      "actionTypes": [
+        {
+          "intent": "bridge",
+          "stage": "instant"
+        }
+      ],
+      "legSizing": [
+        "sized"
+      ],
+      "addresses": {
+        "staging": {},
+        "prod": {}
+      },
+      "availableChains": {
+        "staging": [],
+        "prod": []
+      },
+      "amountMeta": [
+        {
+          "direction": "IN",
+          "denomination": "TOKEN"
+        }
+      ],
+      "sized": true,
+      "erc165": [
+        "ISuperHookInflowOutflow",
+        "ISuperHookOutflow"
+      ],
+      "requiresApproval": false,
+      "approveVariant": null,
+      "asyncLifecycle": null,
+      "compatibleProtocols": [
+        "chainlink-ccip"
       ]
     },
     "CircleGatewayWalletHook": {
