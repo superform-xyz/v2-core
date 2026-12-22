@@ -32,12 +32,14 @@ ftest :; forge test
 # secret exists. BinanceHookTxCapResetE2E (second contract in BinanceHookE2E.t.sol) is excluded
 # alongside BinanceHookE2E: the `--no-match-contract` regex is matched against contract names, so
 # the sibling never matched and kept failing CI on BSC endpoint TLS errors (PR #1038, 2026-10-27).
+# BStocksSuperVaultLiveFork excluded too: live Binance quote-and-swap API (rate-limited), unpinned BSC fork and
+# market-dependent pool depth. Run locally with BSC_RPC_URL + BINANCE_WEB3_API_KEY / BINANCE_WEB3_SECRET_KEY.
 # Both HyperCorePerpPositionOracle fork suites excluded as well: they read live HyperCore state through the
 # public HyperEVM RPC (vm.rpc eth_calls, unthrottled by --compute-units-per-second) and assert on a live
 # market-maker vault; the live variant also shells out to the Hyperliquid info API with ffi curl. Both run
 # locally via `make ftest`; the mocked unit suites (HyperCoreReadLibTest, HyperCorePerpPositionOracleTest,
 # HyperCoreDeploymentTest) cover CI.
-FLARE_FORK_TESTS := FirelightHooksE2E|FirelightOracleFork|FlareWrappedNativeHookE2E|FlareRFLRHooksE2E|FlareClaimRFLRV2E2E|AlgebraIntegralFlareE2E|SpectraMetaVaultOracleFlare|ERC20YieldSourceOracleBSCFork|BinanceHookE2E|BinanceHookTxCapResetE2E|HyperCorePerpPositionOracleFork|HyperCorePerpPositionOracleLiveFork|GyldBondKatanaFork|GyldRfqStrategyKatanaFork|SushiSwapKatanaFork|SushiSwapKatanaDestinationFork|SushiSwapKatanaRelayE2E|EverlongKatanaFork|EverlongKatanaRelayE2E|EverlongKatanaChainsE2E
+FLARE_FORK_TESTS := BStocksSuperVaultLiveFork|FirelightHooksE2E|FirelightOracleFork|FlareWrappedNativeHookE2E|FlareRFLRHooksE2E|FlareClaimRFLRV2E2E|AlgebraIntegralFlareE2E|SpectraMetaVaultOracleFlare|ERC20YieldSourceOracleBSCFork|BinanceHookE2E|BinanceHookTxCapResetE2E|HyperCorePerpPositionOracleFork|HyperCorePerpPositionOracleLiveFork|GyldBondKatanaFork|GyldRfqStrategyKatanaFork|SushiSwapKatanaFork|SushiSwapKatanaDestinationFork|SushiSwapKatanaRelayE2E|EverlongKatanaFork|EverlongKatanaRelayE2E|EverlongKatanaChainsE2E
 
 ftest-ci :; forge test -vvv --jobs 10 --compute-units-per-second 150 --no-match-contract "$(FLARE_FORK_TESTS)"
 
