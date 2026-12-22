@@ -21,12 +21,14 @@ abstract contract BinanceAPIParser is CommonBase, BaseAPIParser {
     string internal constant BINANCE_SECRET_KEY_ENV = "BINANCE_WEB3_SECRET_KEY";
     string internal constant BINANCE_FFI_SCRIPT = "test/utils/parsers/binance_quote_and_swap.sh";
 
-    /// @dev The subset of `data.tx` the hook needs.
+    /// @dev The subset of `data.tx` the hook needs, plus whether the route has a market-maker leg.
     struct BinanceSwapTx {
         address to;
         bytes data;
         uint256 value;
         uint256 minReceiveAmount;
+        /// @dev A route source named `Rfq <maker>` (e.g. `Rfq Neptunex`): filled by a market maker, not a pool
+        bool makerLeg;
     }
 
     function binanceCredentialsPresent() internal view returns (bool) {
@@ -34,26 +36,31 @@ abstract contract BinanceAPIParser is CommonBase, BaseAPIParser {
             && bytes(vm.envOr(BINANCE_SECRET_KEY_ENV, string(""))).length != 0;
     }
 
-    /// @notice GET /api/v1/dex/aggregator/quote-and-swap with `vendor=LiquidMesh` and `enableRfq=false`
-    ///         (bStock pairs default to RFQ ON; the AMM hook must never receive RFQ settlement calldata).
+    /// @notice GET /api/v1/dex/aggregator/quote-and-swap with `vendor=LiquidMesh`.
+    /// @dev `enableRFQ` decides whether market makers may fill part of the route. Either way the response must
+    ///      be a standard swap (`executionMode` SWAP, no `rfq` object): the hook only takes router calldata, and
+    ///      a standalone RFQ order (typed data for the taker to sign) reverts here as `UnexpectedExecutionMode`.
+    ///      bStock pairs default to RFQ on when the flag is absent or misspelled.
     /// @param chainId Binance chain id (56 = BSC)
     /// @param fromToken Sell token
     /// @param toToken Buy token
     /// @param amount Sell amount, smallest unit
     /// @param wallet Transaction sender / receiver
     /// @param slippagePercent e.g. "1" for 1%
+    /// @param enableRFQ true: market makers may fill legs of the route; false: pools only
     function binanceQuoteAndSwap(
         uint64 chainId,
         address fromToken,
         address toToken,
         uint256 amount,
         address wallet,
-        string memory slippagePercent
+        string memory slippagePercent,
+        bool enableRFQ
     )
         internal
         returns (BinanceSwapTx memory swapTx)
     {
-        string[] memory cmd = new string[](8);
+        string[] memory cmd = new string[](9);
         cmd[0] = "bash";
         cmd[1] = BINANCE_FFI_SCRIPT;
         cmd[2] = uint256(chainId).toString();
@@ -62,6 +69,7 @@ abstract contract BinanceAPIParser is CommonBase, BaseAPIParser {
         cmd[5] = amount.toString();
         cmd[6] = toChecksumString(wallet);
         cmd[7] = slippagePercent;
+        cmd[8] = enableRFQ ? "true" : "false";
 
         string memory json = string(vm.ffi(cmd));
         // Transport-level failure (no body at all) → callers may SKIP. Everything else is a FAILURE:
@@ -69,17 +77,23 @@ abstract contract BinanceAPIParser is CommonBase, BaseAPIParser {
         if (bytes(json).length == 0) revert EmptyResponse();
         // Error bodies look like {"data":"","code":40101,"timestamp":...,"msg":"Invalid API Key"}
         if (!_contains(json, '"tx":{')) revert ApiError(json);
+        if (!_contains(json, '"executionMode":"SWAP"') || !_contains(json, '"rfq":null')) {
+            revert UnexpectedExecutionMode(json);
+        }
 
         swapTx.to = vm.parseAddress(_extractString(json, '"to":"'));
         swapTx.data = fromHex(_extractString(json, '"data":"0x', "0x"));
         swapTx.value = _extractNumber(json, '"value":');
         swapTx.minReceiveAmount = _extractNumber(json, '"minReceiveAmount":');
+        swapTx.makerLeg = _contains(json, '"dexName":"Rfq ');
     }
 
     /// @notice Transport failure: the ffi command produced no body. The only condition a test may skip on.
     error EmptyResponse();
     /// @notice The API answered without a `tx` object (error body or changed shape).
     error ApiError(string body);
+    /// @notice The API answered with something other than a standard swap (e.g. a standalone RFQ order).
+    error UnexpectedExecutionMode(string body);
     /// @notice A required numeric field is missing.
     error MissingField(string key);
 
