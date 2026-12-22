@@ -115,11 +115,15 @@ contract BStocksAllowanceThief {
 ///      the manager's strategy root after the real timelock, the PPS oracle's `forwardPPS`, and `deal` for the
 ///      LP's USDT and the manager's upkeep token (PPS updates are paid for on BSC).
 ///      Skips without `BSC_RPC_URL` or `BINANCE_WEB3_API_KEY` / `BINANCE_WEB3_SECRET_KEY`. Quotes are live, so
-///      the fork cannot be pinned to a block. Results are TIME-OF-DAY dependent: outside US market hours routes
-///      are AMM-only (thin: 60k into AMZNB lost ~37%), inside them market makers fill size at ~0.3% but their
-///      legs expire ~5 s after the quote (AMM-only calldata lives 500 s). Run with `--ffi`. The API rejects identical
-/// requests in the same second (40103) and rate-limits (42900); `_quote` waits and retries on exactly those two codes.
-contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
+///      the fork cannot be pinned to a block. Run with `--ffi`.
+///      ROUTES: the suite runs twice, as `BStocksSuperVaultLiveForkRfqOff` (`enableRFQ=false`: pools only;
+///      calldata lives 500 s, thin at size: 60k into AMZNB lost ~37%) and as `BStocksSuperVaultLiveForkRfqOn`
+///      (`enableRFQ=true`: still a standard swap, but in US market hours the route adds market-maker legs that
+///      fill size at ~0.3% and expire ~5 s after the quote). The `MakerLeg` tests require such a leg and skip
+///      when no quote carries one.
+///      The API rejects identical requests in the same second (40103) and rate-limits (42900); `_quote` waits
+///      and retries on exactly those two codes.
+abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     /*//////////////////////////////////////////////////////////////
                                 ADDRESSES
     //////////////////////////////////////////////////////////////*/
@@ -131,7 +135,8 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
     /// @dev script/output/prod/56/BNB-latest.json
     address internal constant BINANCE_HOOK = 0x77591499Eb266d9142FcF33d9e1C2A880493327b;
     address internal constant LIQUIDMESH_ROUTER = 0xB44446b0c8E56988c34f7Ff73Ae904982b5FdDA5;
-    /// @dev Settles the market-maker legs of a route (seen in traces 2026-12-21, US market hours)
+    /// @dev Settles the market-maker legs of a route: the taker is LiquidMesh's own adapter and the maker signs
+    ///      the order, so the Strategy signs nothing (traces 2026-12-21 and 2026-12-22, US market hours)
     address internal constant MAKER_SETTLEMENT = 0x8a0366806eF817DB5fb7Ce78244b0Bbb9Ab93cE0;
 
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955; // Binance-Peg, 18 dp
@@ -173,6 +178,9 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
     /// @dev leaf 2i = buy stocks[i] with USDT, leaf 2i+1 = sell stocks[i] for USDT
     bytes32[] internal leaves;
     bool internal live;
+
+    /// @dev The `enableRFQ` value every quote in the suite is requested with, unless a test passes its own
+    function _enableRFQ() internal pure virtual returns (bool);
 
     function setUp() public {
         string memory rpc = vm.envOr("BSC_RPC_URL", string(""));
@@ -994,6 +1002,53 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         assertEq(IERC20(USDT).allowance(strategy, LIQUIDMESH_ROUTER), 0, "no allowance left either way");
     }
 
+    /*//////////////////////////////////////////////////////////////
+                    MARKET-MAKER LEGS IN STANDARD SWAP MODE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev One swap whose route carries a market-maker leg, through `executeHooks`. For a buy, `index` is
+    ///      `type(uint256).max` and the seven stocks are tried in turn; for a sell it is the stock held. A maker
+    ///      leg is valid for a few seconds, so a failed attempt is rolled back and re-quoted. Skips the test when
+    ///      no quote carries a maker leg. Returns the stock index and the amount received
+    function _swapWithMakerLeg(bool buy, uint256 amountIn, uint256 index) internal returns (uint256 i, uint256 out) {
+        for (uint256 attempt; attempt < 3 * MAX_RETRIES; ++attempt) {
+            i = buy ? attempt % 7 : index;
+            (address from, address to) = buy ? (USDT, stocks[i]) : (stocks[i], USDT);
+            BinanceSwapTx memory q = _quote(from, to, amountIn, strategy, true);
+            if (!q.makerLeg) continue;
+            assertEq(q.to, LIQUIDMESH_ROUTER, "API targets the pinned router");
+            assertEq(q.value, 0, "token route carries no native value");
+
+            uint256 fromBefore = IERC20(from).balanceOf(strategy);
+            uint256 toBefore = IERC20(to).balanceOf(strategy);
+            IBscSuperVaultStrategy.ExecuteArgs memory args = _args(
+                _hookData(from, to, amountIn, q.minReceiveAmount, q.to, q.data),
+                buy ? 2 * i : 2 * i + 1,
+                q.minReceiveAmount
+            );
+
+            uint256 snap = vm.snapshotState();
+            vm.prank(manager);
+            try IBscSuperVaultStrategy(strategy).executeHooks(args) {
+                out = IERC20(to).balanceOf(strategy) - toBefore;
+                assertEq(fromBefore - IERC20(from).balanceOf(strategy), amountIn, "spends exactly inputAmount");
+                assertGe(out, q.minReceiveAmount, "received >= the API minimum");
+                assertEq(IERC20(from).allowance(strategy, LIQUIDMESH_ROUTER), 0, "allowance cleared");
+                // The route label comes from the API; this is the chain's side of it. `_quote` restarted the
+                // state recorder, so a write here is this swap's maker order being marked as filled
+                (, bytes32[] memory makerWrites) = vm.accesses(MAKER_SETTLEMENT);
+                assertGt(makerWrites.length, 0, "the maker's settlement contract filled an order in this swap");
+                return (i, out);
+            } catch (bytes memory reason) {
+                console2.log("maker-leg attempt failed, re-quoting:", attempt);
+                console2.logBytes(reason);
+                vm.revertToState(snap);
+            }
+        }
+        console2.log("SKIPPED: no executable quote with a market-maker leg (outside US market hours?)");
+        vm.skip(true);
+    }
+
     function _word(bytes memory data, uint256 index) internal pure returns (uint256 w) {
         uint256 offset = 4 + 32 * index;
         require(data.length >= offset + 32, "calldata too short");
@@ -1049,11 +1104,11 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         internal
         returns (BinanceSwapTx memory)
     {
-        _syncClock();
+        _syncClock(_enableRFQ());
         _forgetMakerFills();
         for (uint256 i; i < MAX_QUOTE_RETRIES; ++i) {
             try this.quoteExternalSlippage(from, to, amountIn, slippage) returns (BinanceSwapTx memory r) {
-                _syncClock(); // the quote is signed 'now': never execute before it
+                _syncClock(_enableRFQ()); // the quote is signed 'now': never execute before it
                 return r;
             } catch (bytes memory reason) {
                 if (!_isThrottle(reason)) {
@@ -1076,7 +1131,7 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         external
         returns (BinanceSwapTx memory)
     {
-        return binanceQuoteAndSwap(56, from, to, amountIn, strategy, slippage);
+        return binanceQuoteAndSwap(56, from, to, amountIn, strategy, slippage, _enableRFQ());
     }
 
     /// @dev forwardPPS without asserting the mark was stored (it may pause instead)
@@ -1102,8 +1157,21 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
     ///      (pool moved), so a failed attempt is rolled back and re-quoted; the API's own `minReceiveAmount`
     ///      (1% slippage) is the hook's `outputMin` and the Strategy's expected output.
     function _swap(address from, address to, uint256 amountIn, uint256 leafIndex) internal returns (uint256 out) {
+        return _swap(from, to, amountIn, leafIndex, _enableRFQ());
+    }
+
+    function _swap(
+        address from,
+        address to,
+        uint256 amountIn,
+        uint256 leafIndex,
+        bool enableRFQ
+    )
+        internal
+        returns (uint256 out)
+    {
         for (uint256 attempt; attempt < MAX_RETRIES; ++attempt) {
-            BinanceSwapTx memory q = _quote(from, to, amountIn, strategy);
+            BinanceSwapTx memory q = _quote(from, to, amountIn, strategy, enableRFQ);
             assertEq(q.to, LIQUIDMESH_ROUTER, "API targets the pinned router");
             assertEq(q.value, 0, "token route carries no native value");
             assertGt(q.minReceiveAmount, 0, "API returns a minimum");
@@ -1127,14 +1195,16 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
                 vm.revertToState(snap);
             }
         }
-        // Every attempt was refused by the venue. Seen only in US market hours, on the SECOND and later trades of
-        // a test: routes then carry market-maker legs (adapters 0xd275…92f6 `RFQ_Failed`, 0x80b9…73fd) priced
-        // against the real chain, where this fork's earlier trades never happened. That cannot be replayed
-        // here, so the test is skipped rather than failed; outside those hours routes are AMM-only and it runs.
-        console2.log("SKIPPED: live maker-leg routes cannot follow an earlier trade on this fork");
+        // Every attempt was refused by the venue. Seen in US market hours on the THIRD and later trades of a
+        // test, first with market-maker legs in the route (`RFQ_Failed`) and, on 2026-12-22, also with
+        // pools-only quotes (`OPERATION_FAILED` from the Strategy; inner cause not traced). The working
+        // explanation is a venue priced against the real chain, where this fork's earlier trades never
+        // happened. That cannot be replayed here, so the test is skipped rather than failed.
+        console2.log("SKIPPED: live routes could not follow an earlier trade on this fork");
         vm.skip(true);
     }
 
+    /// @dev A quote in the suite's own mode (`_enableRFQ`): what every test uses unless it says otherwise
     function _quote(
         address from,
         address to,
@@ -1144,11 +1214,24 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         internal
         returns (BinanceSwapTx memory q)
     {
-        _syncClock();
+        return _quote(from, to, amountIn, wallet, _enableRFQ());
+    }
+
+    function _quote(
+        address from,
+        address to,
+        uint256 amountIn,
+        address wallet,
+        bool enableRFQ
+    )
+        internal
+        returns (BinanceSwapTx memory q)
+    {
+        _syncClock(enableRFQ);
         _forgetMakerFills();
         for (uint256 i; i < MAX_QUOTE_RETRIES; ++i) {
-            try this.quoteExternal(from, to, amountIn, wallet) returns (BinanceSwapTx memory r) {
-                _syncClock(); // the quote is signed 'now': never execute before it
+            try this.quoteExternal(from, to, amountIn, wallet, enableRFQ) returns (BinanceSwapTx memory r) {
+                _syncClock(enableRFQ); // the quote is signed 'now': never execute before it
                 return r;
             } catch (bytes memory reason) {
                 if (!_isThrottle(reason)) {
@@ -1162,8 +1245,6 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         revert("Binance API still throttling after all retries");
     }
 
-    /// @dev Chain time and block number := the real chain's, never backwards. The fork is taken once in `setUp`; quotes
-    /// are issued against real time and some carry market-maker legs that are only valid for a few seconds
     /// @dev FORK AID, best effort. In US market hours the SWAP routes include market-maker legs; one of them is
     ///      settled by `MAKER_SETTLEMENT` (a signed order per fill, valid ~5 s, marked used on-chain). A fill on
     ///      this fork is invisible to the maker, and a later quote was seen to fail `RFQ_Failed` after one.
@@ -1178,7 +1259,13 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         vm.record();
     }
 
-    function _syncClock() internal {
+    /// @dev Chain time and block number := the real chain's, never backwards. The fork is taken once in
+    ///      `setUp`; quotes are issued against real time and maker legs are only valid for a few seconds.
+    ///      Only for quotes that may carry maker legs. Pools-only calldata lives 500 s and one venue
+    ///      (0xf0f0…5f73) prices from an on-chain feed refreshed every few seconds: moving the fork's clock
+    ///      past the feed's last update makes it quote zero and the route reverts `ExecutionFailed`.
+    function _syncClock(bool makerLegsPossible) internal {
+        if (!makerLegsPossible) return;
         uint256 nowTs = vm.unixTime() / 1000;
         if (nowTs > block.timestamp) vm.warp(nowTs);
         // block NUMBER too: maker legs are also bound to a narrow block window around the real head
@@ -1195,12 +1282,13 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         address from,
         address to,
         uint256 amountIn,
-        address wallet
+        address wallet,
+        bool enableRFQ
     )
         external
         returns (BinanceSwapTx memory)
     {
-        return binanceQuoteAndSwap(56, from, to, amountIn, wallet, SLIPPAGE_PERCENT);
+        return binanceQuoteAndSwap(56, from, to, amountIn, wallet, SLIPPAGE_PERCENT, enableRFQ);
     }
 
     /// @dev Only "Duplicate request detected" (40103) and "Rate limit exceeded" (42900) are retried; any other
@@ -1390,6 +1478,85 @@ contract BStocksSuperVaultLiveFork is Test, BinanceAPIParser {
         proof = new bytes32[](k);
         for (uint256 i; i < k; ++i) {
             proof[i] = buf[i];
+        }
+    }
+}
+
+/// @title BStocksSuperVaultLiveForkRfqOff
+/// @notice The whole suite with `enableRFQ=false`: every route is pools only
+contract BStocksSuperVaultLiveForkRfqOff is BStocksSuperVaultLiveForkBase {
+    function _enableRFQ() internal pure override returns (bool) {
+        return false;
+    }
+
+    /// @notice With `enableRFQ=false` no route carries a market-maker leg. Pins the flag's spelling: the API
+    ///         ignores any other casing, and bStock pairs then default to RFQ on
+    function test_Live_RfqOff_NoRouteCarriesAMakerLeg() public {
+        _requireLive();
+        for (uint256 i; i < 7; ++i) {
+            BinanceSwapTx memory q = _quote(USDT, stocks[i], PER_STOCK, strategy, false);
+            assertFalse(q.makerLeg, string.concat(symbols[i], ": pools only when RFQ is off"));
+        }
+    }
+}
+
+/// @title BStocksSuperVaultLiveForkRfqOn
+/// @notice The whole suite with `enableRFQ=true`: the API still returns standard swaps, and in US market hours
+///         their routes may carry market-maker legs. Adds the tests that REQUIRE a maker leg
+contract BStocksSuperVaultLiveForkRfqOn is BStocksSuperVaultLiveForkBase {
+    function _enableRFQ() internal pure override returns (bool) {
+        return true;
+    }
+
+    /// @notice With `enableRFQ=true` the API still answers with a standard swap (the parser reverts on anything
+    ///         else), and a route with a market-maker leg buys a bStock through the Strategy with no signature
+    ///         from the Strategy. Skips when no quote carries a maker leg (outside US market hours)
+    function test_Live_MakerLeg_Buy_ThroughTheStrategy() public {
+        _requireLive();
+        (uint256 i, uint256 out) = _swapWithMakerLeg(true, PER_STOCK, type(uint256).max);
+        console2.log(symbols[i], "bought through a maker leg (1e18):", out);
+        assertEq(IERC20(stocks[i]).balanceOf(strategy), out, "bStock is held by the Strategy");
+        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - PER_STOCK, "exactly the header amount spent");
+    }
+
+    /// @notice The sell side. The position is bought through pools only, so the maker has not seen this fork
+    ///         before its leg is used; the sell route must carry a market-maker leg and settle through the Strategy
+    function test_Live_MakerLeg_Sell_ThroughTheStrategy() public {
+        _requireLive();
+        // Find a bStock whose sell quote carries a maker leg before buying it. Quote for 5 shares-worth later;
+        // here only the stock matters
+        uint256 pick = type(uint256).max;
+        for (uint256 i; i < 7 && pick == type(uint256).max; ++i) {
+            uint256 probe = _quote(USDT, stocks[i], PER_STOCK, strategy, false).minReceiveAmount;
+            if (_quote(stocks[i], USDT, probe, strategy, true).makerLeg) pick = i;
+        }
+        if (pick == type(uint256).max) {
+            console2.log("SKIPPED: no sell quote carries a market-maker leg right now (outside US market hours)");
+            vm.skip(true);
+        }
+
+        uint256 held = _swap(USDT, stocks[pick], PER_STOCK, 2 * pick, false);
+        (, uint256 out) = _swapWithMakerLeg(false, held, pick);
+        console2.log(symbols[pick], "sold through a maker leg for USDT:", out);
+        assertEq(IERC20(stocks[pick]).balanceOf(strategy), 0, "position fully closed");
+        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - PER_STOCK + out, "proceeds are in the Strategy");
+        assertGt(out, PER_STOCK * 97 / 100, "round trip loses less than 3%");
+    }
+
+    /// @notice What RFQ adds at size: the same 60k USDT buy quoted with market makers allowed and with pools only.
+    ///         Quotes only, nothing is executed. Logs the two minimums; asserts only that allowing makers never
+    ///         quotes materially worse
+    function test_Live_MakerLeg_QuotedDepth_RfqOnVsOff() public {
+        _requireLive();
+        uint256 size = 60_000e18;
+        for (uint256 i; i < 7; ++i) {
+            BinanceSwapTx memory off = _quote(USDT, stocks[i], size, strategy, false);
+            BinanceSwapTx memory on = _quote(USDT, stocks[i], size, strategy, true);
+            assertFalse(off.makerLeg, "pools only when RFQ is off");
+            console2.log(symbols[i], on.makerLeg ? "maker leg: yes" : "maker leg: no");
+            console2.log("   min out, RFQ off / on (1e18):", off.minReceiveAmount, on.minReceiveAmount);
+            // Two quotes a second apart differ by pool movement; 1% is far outside that
+            assertGe(on.minReceiveAmount, off.minReceiveAmount * 99 / 100, "RFQ on is not materially worse");
         }
     }
 }

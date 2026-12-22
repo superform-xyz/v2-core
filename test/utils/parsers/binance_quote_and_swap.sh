@@ -4,7 +4,9 @@
 ###################################################################################
 # Called from BinanceAPIParser.sol through `vm.ffi`. Prints the raw JSON body to stdout.
 #
-# Args: <binanceChainId> <fromTokenAddress> <toTokenAddress> <amount> <userWalletAddress> <slippagePercent>
+# Args: <binanceChainId> <fromTokenAddress> <toTokenAddress> <amount> <userWalletAddress> <slippagePercent> <enableRFQ>
+#       <enableRFQ> is `true` or `false`. The API only reads the key spelled `enableRFQ`; any other casing is
+#       ignored and bStock pairs then default to RFQ on (market-maker legs in the route).
 # Env:  BINANCE_WEB3_API_KEY, BINANCE_WEB3_SECRET_KEY (required)
 #       BINANCE_WEB3_API_BASE (optional, default https://web3.binance.com/build)
 #
@@ -20,6 +22,7 @@ TO_TOKEN="${3:?toTokenAddress}"
 AMOUNT="${4:?amount}"
 WALLET="${5:?userWalletAddress}"
 SLIPPAGE="${6:?slippagePercent}"
+ENABLE_RFQ="${7:?enableRFQ}"
 
 API_KEY="${BINANCE_WEB3_API_KEY:?BINANCE_WEB3_API_KEY not set}"
 SECRET_KEY="${BINANCE_WEB3_SECRET_KEY:?BINANCE_WEB3_SECRET_KEY not set}"
@@ -34,6 +37,7 @@ RECV_WINDOW="${BINANCE_WEB3_RECV_WINDOW:-15000}"
 [[ "$AMOUNT" =~ ^[0-9]{1,78}$ ]] || { echo "bad amount: $AMOUNT" >&2; exit 2; }
 [[ "$WALLET" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "bad userWalletAddress: $WALLET" >&2; exit 2; }
 [[ "$SLIPPAGE" =~ ^[0-9]{1,3}(\.[0-9]{1,4})?$ ]] || { echo "bad slippagePercent: $SLIPPAGE" >&2; exit 2; }
+[[ "$ENABLE_RFQ" =~ ^(true|false)$ ]] || { echo "bad enableRFQ: $ENABLE_RFQ" >&2; exit 2; }
 [[ "$RECV_WINDOW" =~ ^[0-9]{1,6}$ ]] || { echo "bad recvWindow: $RECV_WINDOW" >&2; exit 2; }
 
 # The signed request carries the API key; never let a stray env var redirect it off binance.com.
@@ -44,7 +48,7 @@ fi
 
 API_PATH="/api/v1/dex/aggregator/quote-and-swap"
 # Alphabetical key order (matches the SDK's url-encoded query string).
-QUERY="amount=${AMOUNT}&binanceChainId=${CHAIN_ID}&enableRfq=false&fromTokenAddress=${FROM_TOKEN}&slippagePercent=${SLIPPAGE}&toTokenAddress=${TO_TOKEN}&userWalletAddress=${WALLET}&vendor=LiquidMesh"
+QUERY="amount=${AMOUNT}&binanceChainId=${CHAIN_ID}&enableRFQ=${ENABLE_RFQ}&fromTokenAddress=${FROM_TOKEN}&slippagePercent=${SLIPPAGE}&toTokenAddress=${TO_TOKEN}&userWalletAddress=${WALLET}&vendor=LiquidMesh"
 
 if date --version >/dev/null 2>&1; then
     TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"            # GNU
