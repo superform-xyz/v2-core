@@ -32,7 +32,24 @@ interface IGroupStrategy {
     error HOOK_VALIDATION_FAILED();
     error INSUFFICIENT_LIQUIDITY();
     error PPS_EXPIRED();
+    error STALE_PPS();
+    error STRATEGY_PAUSED();
+    error BOUNDS_EXCEEDED(uint256 minAllowed, uint256 maxAllowed, uint256 actual);
+    error NOT_ENOUGH_FREE_ASSETS_FEE_SKIM();
+    error SKIM_TIMELOCK_ACTIVE();
+    error MANAGER_NOT_AUTHORIZED();
 
+    function skimPerformanceFee() external;
+    function fulfillCancelRedeemRequests(address[] calldata controllers) external;
+    /// @dev Called by the controller: the loss it accepts between its request and the fulfilment
+    function setRedeemSlippage(uint16 slippageBps) external;
+    /// @dev `action` 0 adds the source
+    function manageYieldSource(address source, address oracle, uint8 action) external;
+    function getYieldSources() external view returns (address[] memory);
+    function getYieldSource(address source) external view returns (address oracle);
+    function vaultHwmPps() external view returns (uint256);
+    function vaultUnrealizedProfit() external view returns (uint256);
+    function getConfigInfo() external view returns (IGroupAggregator.FeeConfig memory);
     function executeHooks(ExecuteArgs calldata args) external payable;
     function fulfillRedeemRequests(address[] calldata controllers, uint256[] calldata totalAssetsOut) external;
     function managePPSExpiration(PPSExpirationAction action, uint256 ppsExpiration) external;
@@ -61,6 +78,8 @@ interface IGroupAggregator {
         FeeConfig feeConfig;
     }
 
+    error UNAUTHORIZED_UPDATE_AUTHORITY();
+
     function createVault(VaultCreationParams calldata params)
         external
         returns (address superVault, address strategy, address escrow);
@@ -71,8 +90,18 @@ interface IGroupAggregator {
     function getPPS(address strategy) external view returns (uint256);
     function getLastUpdateTimestamp(address strategy) external view returns (uint256);
     function depositUpkeep(address strategy, uint256 amount) external;
+    function getUpkeepBalance(address strategy) external view returns (uint256);
     function isStrategyPaused(address strategy) external view returns (bool);
     function isPPSStale(address strategy) external view returns (bool);
+    function getMinUpdateInterval(address strategy) external view returns (uint256);
+    function getMaxStaleness(address strategy) external view returns (uint256);
+    function getDeviationThreshold(address strategy) external view returns (uint256);
+    function updateDeviationThreshold(address strategy, uint256 deviationThreshold) external;
+    function getMainManager(address strategy) external view returns (address);
+    function getSecondaryManagers(address strategy) external view returns (address[] memory);
+    function pauseStrategy(address strategy) external;
+    function unpauseStrategy(address strategy) external;
+    function isAnyManager(address manager, address strategy) external view returns (bool);
 }
 
 /// @dev The deployed SuperGovernor: hook registry, validator set and PPS oracle pointer
@@ -85,6 +114,9 @@ interface IGroupGovernor {
     function getUpkeepCostPerSingleUpdate(address oracle) external view returns (uint256);
     function getAddress(bytes32 key) external view returns (address);
     function UPKEEP_TOKEN() external view returns (bytes32);
+    function TREASURY() external view returns (bytes32);
+    /// @dev `feeType` 1 is the share of a performance fee that goes to the treasury, in bps
+    function getFee(uint8 feeType) external view returns (uint256);
     function setValidatorConfig(
         uint256 version,
         address[] calldata validators,
@@ -112,13 +144,21 @@ interface IGroupPpsOracle {
 
 interface IGroupVault {
     function requestRedeem(uint256 shares, address controller, address owner) external returns (uint256);
+    function cancelRedeemRequest(uint256 requestId, address controller) external;
+    function claimCancelRedeemRequest(
+        uint256 requestId,
+        address receiver,
+        address controller
+    )
+        external
+        returns (uint256 shares);
 }
 
 interface IGroupHookInspect {
     function inspect(bytes calldata data) external view returns (bytes memory);
 }
 
-/// @title CrossChainVaultGroupEthBaseFork
+/// @title CrossChainVaultGroupBase
 /// @notice Fork e2e of a cross-chain vault group: one GHO SuperVault on Ethereum and one on Base, with local shares
 ///         and ONE price per share for the whole group. The curator moves GHO between the two strategies over CCIP
 ///         and deploys it into sGHO on Ethereum; depositors on either chain are priced the same and Base redemptions
@@ -132,8 +172,9 @@ interface IGroupHookInspect {
 ///      CcipV2Helper (see CCIPPigeonRelay). (3) The in-transit ledger, which in production lives in the validators'
 ///      NAV computation: the harness adds an amount when a send is seen and removes it when it is delivered.
 ///      (4) The CCIP hook is deployed and registered by the test, it is not live yet.
-///      Fees are off. Yield is real sGHO accrual, except where a test says it uses a labelled `deal`
-contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
+///      Vault settings come from `_creationParams`, so each suite states its own. Yield is real sGHO accrual, except
+///      where a test says it uses a labelled `deal`
+abstract contract CrossChainVaultGroupBase is CCIPPigeonRelay {
     /*//////////////////////////////////////////////////////////////
                                 CONSTANTS
     //////////////////////////////////////////////////////////////*/
@@ -191,7 +232,10 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
     Member internal eth;
     Member internal base;
 
+    /// @dev Main manager: owns the root, the expiry and the pause switches
     address internal manager = makeAddr("curator");
+    /// @dev Runs hooks and fulfils redemptions. The main manager unless a suite sets a secondary manager
+    address internal operator;
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal carol = makeAddr("carol");
@@ -214,7 +258,7 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
     /*//////////////////////////////////////////////////////////////
                                  SETUP
     //////////////////////////////////////////////////////////////*/
-    function setUp() public {
+    function setUp() public virtual {
         eth.name = "Ethereum";
         eth.fork = vm.createSelectFork(vm.envString("ETHEREUM_RPC_URL"), ETH_FORK_BLOCK);
         eth.asset = GHO_ETH;
@@ -232,6 +276,9 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
         _deployCcipHelper();
         clock = tEth > tBase ? tEth : tBase;
         _warpAll();
+
+        _configure();
+        if (operator == address(0)) operator = manager;
 
         _initMember(eth);
         _initMember(base);
@@ -259,9 +306,50 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
 
         // The curator pays the CCIP fee in native on whichever chain sends
         _select(eth);
-        vm.deal(manager, 10 ether);
+        vm.deal(operator, 10 ether);
         _select(base);
-        vm.deal(manager, 10 ether);
+        vm.deal(operator, 10 ether);
+    }
+
+    /// @dev Pays for `updates` PPS updates of the member, at the chain's current cost. `m`'s fork is selected
+    function _fundUpkeep(Member storage m, uint256 updates) internal {
+        IGroupGovernor gov = IGroupGovernor(SV_GOVERNOR);
+        uint256 upkeep = updates * gov.getUpkeepCostPerSingleUpdate(gov.getActivePPSOracle());
+        if (upkeep > 0) {
+            address upkeepToken = gov.getAddress(gov.UPKEEP_TOKEN());
+            deal(upkeepToken, manager, upkeep);
+            vm.startPrank(manager);
+            IERC20(upkeepToken).approve(SV_AGGREGATOR, upkeep);
+            IGroupAggregator(SV_AGGREGATOR).depositUpkeep(m.strategy, upkeep);
+            vm.stopPrank();
+        }
+    }
+
+    /// @dev Runs once both forks exist and before the vaults are created
+    function _configure() internal virtual { }
+
+    /// @dev The settings each member is created with. `m`'s fork is selected
+    function _creationParams(Member storage m) internal virtual returns (IGroupAggregator.VaultCreationParams memory) {
+        uint256 minStaleness = IGroupGovernor(SV_GOVERNOR).getMinStaleness();
+        return IGroupAggregator.VaultCreationParams({
+            asset: m.asset,
+            name: string.concat("Group GHO Vault ", m.name),
+            symbol: "svGHO",
+            mainManager: manager,
+            secondaryManagers: new address[](0),
+            minUpdateInterval: 0,
+            maxStaleness: minStaleness > 1 days ? minStaleness : 1 days,
+            feeConfig: IGroupAggregator.FeeConfig({
+                performanceFeeBps: 0, managementFeeBps: 0, recipient: makeAddr("fees")
+            })
+        });
+    }
+
+    /// @dev Per-member settings applied right after creation. `m`'s fork is selected
+    function _afterCreate(Member storage m) internal virtual {
+        // Proposed now so the expiry guard test can execute it after the 1-week timelock; other tests ignore it
+        vm.prank(manager);
+        IGroupStrategy(m.strategy).managePPSExpiration(IGroupStrategy.PPSExpirationAction.Propose, CADENCE);
     }
 
     function _initMember(Member storage m) internal {
@@ -275,22 +363,7 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
         vm.prank(GOVERNOR_ROLE_HOLDER);
         gov.setValidatorConfig(1, validators, new bytes[](1), 1, "");
 
-        uint256 minStaleness = gov.getMinStaleness();
-        (m.vault, m.strategy,) = IGroupAggregator(SV_AGGREGATOR)
-            .createVault(
-                IGroupAggregator.VaultCreationParams({
-                    asset: m.asset,
-                    name: string.concat("Group GHO Vault ", m.name),
-                    symbol: "svGHO",
-                    mainManager: manager,
-                    secondaryManagers: new address[](0),
-                    minUpdateInterval: 0,
-                    maxStaleness: minStaleness > 1 days ? minStaleness : 1 days,
-                    feeConfig: IGroupAggregator.FeeConfig({
-                        performanceFeeBps: 0, managementFeeBps: 0, recipient: makeAddr("fees")
-                    })
-                })
-            );
+        (m.vault, m.strategy,) = IGroupAggregator(SV_AGGREGATOR).createVault(_creationParams(m));
         vm.label(m.vault, string.concat("vault-", m.name));
         vm.label(m.strategy, string.concat("strategy-", m.name));
 
@@ -299,21 +372,385 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
         gov.registerHook(m.ccipHook);
 
         // PPS updates cost upkeep where payments are on; an unfunded strategy would be paused by its first update
-        uint256 upkeep = 1000 * gov.getUpkeepCostPerSingleUpdate(gov.getActivePPSOracle());
-        if (upkeep > 0) {
-            address upkeepToken = gov.getAddress(gov.UPKEEP_TOKEN());
-            deal(upkeepToken, manager, upkeep);
-            vm.startPrank(manager);
-            IERC20(upkeepToken).approve(SV_AGGREGATOR, upkeep);
-            IGroupAggregator(SV_AGGREGATOR).depositUpkeep(m.strategy, upkeep);
-            vm.stopPrank();
-        }
+        _fundUpkeep(m, 1000);
 
-        // Proposed now so the expiry guard test can execute it after the 1-week timelock; other tests ignore it
-        vm.prank(manager);
-        IGroupStrategy(m.strategy).managePPSExpiration(IGroupStrategy.PPSExpirationAction.Propose, CADENCE);
+        _afterCreate(m);
     }
 
+    /*//////////////////////////////////////////////////////////////
+                          VALIDATOR / GROUP HARNESS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Round 0 plus 10,000 GHO on Ethereum (alice) and 5,000 GHO on Base (bob)
+    function _seed() internal virtual {
+        _postRound();
+        _deposit(eth, alice, 10_000 * UNIT);
+        _deposit(base, bob, 5000 * UNIT);
+    }
+
+    /// @dev What the validators would read: idle GHO on both strategies, the sGHO position at its redeemable value,
+    ///      GHO in flight, and both share supplies. Restores the selected fork
+    function _state() internal returns (GroupState memory g) {
+        uint256 active = vm.activeFork();
+        _select(eth);
+        g.idleEth = IERC20(GHO_ETH).balanceOf(eth.strategy);
+        g.deployedEth = IERC4626(SGHO).convertToAssets(IERC20(SGHO).balanceOf(eth.strategy));
+        g.supplyEth = IERC20(eth.vault).totalSupply();
+        _select(base);
+        g.idleBase = IERC20(GHO_BASE).balanceOf(base.strategy);
+        g.supplyBase = IERC20(base.vault).totalSupply();
+        g.inTransit = inTransit;
+        vm.selectFork(active);
+        vm.warp(clock);
+    }
+
+    function _nav(GroupState memory g) internal pure returns (uint256) {
+        return g.idleEth + g.deployedEth + g.idleBase + g.inTransit;
+    }
+
+    function _pps(GroupState memory g) internal pure returns (uint256) {
+        uint256 supply = g.supplyEth + g.supplyBase;
+        return supply == 0 ? UNIT : _nav(g) * UNIT / supply;
+    }
+
+    /// @dev One group round: the same (pps, timestamp) signed for each member and relayed on its chain
+    function _postRound() internal returns (uint256 pps) {
+        if (clock <= lastRoundTs) _tick(1);
+        pps = _pps(_state());
+        _postRoundOn(eth, pps, clock);
+        _postRoundOn(base, pps, clock);
+        _select(eth);
+        uint256 onEth = IGroupStrategy(eth.strategy).getStoredPPS();
+        _select(base);
+        assertEq(IGroupStrategy(base.strategy).getStoredPPS(), onEth, "both members store the same PPS");
+        ++round;
+    }
+
+    /// @dev Signs (strategy, pps, ts, nonce) with the validator key and relays it through the real oracle
+    function _postRoundOn(Member storage m, uint256 pps, uint256 ts) internal {
+        _relayRound(m, pps, ts);
+        IGroupAggregator agg = IGroupAggregator(SV_AGGREGATOR);
+        assertEq(agg.getPPS(m.strategy), pps, "PPS stored");
+        assertEq(agg.getLastUpdateTimestamp(m.strategy), ts, "round timestamp stored");
+        assertFalse(agg.isStrategyPaused(m.strategy), "strategy not paused by the update");
+        if (ts > lastRoundTs) lastRoundTs = ts;
+    }
+
+    /// @dev The relay alone, with no expectation on the outcome: the aggregator may store, skip or pause
+    function _relayRound(Member storage m, uint256 pps, uint256 ts) internal {
+        _relaySigned(m, pps, ts, _signRound(m, pps, ts));
+    }
+
+    /// @dev The validator's signature over (strategy, pps, ts) at the member's current oracle nonce
+    function _signRound(Member storage m, uint256 pps, uint256 ts) internal returns (bytes memory) {
+        _select(m);
+        IGroupPpsOracle oracle = IGroupPpsOracle(IGroupGovernor(SV_GOVERNOR).getActivePPSOracle());
+        bytes32 structHash = keccak256(
+            abi.encodePacked(oracle.UPDATE_PPS_TYPEHASH(), m.strategy, pps, ts, oracle.noncePerStrategy(m.strategy))
+        );
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(VALIDATOR_KEY, MessageHashUtils.toTypedDataHash(oracle.domainSeparator(), structHash));
+        return abi.encodePacked(r, s, v);
+    }
+
+    /// @dev Relays a signature on the member's chain, whatever it was signed for
+    function _relaySigned(Member storage m, uint256 pps, uint256 ts, bytes memory signature) internal {
+        _select(m);
+        IGroupPpsOracle oracle = IGroupPpsOracle(IGroupGovernor(SV_GOVERNOR).getActivePPSOracle());
+        bytes[][] memory proofs = new bytes[][](1);
+        proofs[0] = new bytes[](1);
+        proofs[0][0] = signature;
+        oracle.updatePPS(
+            IGroupPpsOracle.UpdatePPSArgs({
+                strategies: _one(m.strategy), proofsArray: proofs, ppss: _oneUint(pps), timestamps: _oneUint(ts)
+            })
+        );
+    }
+
+    function _log(string memory label) internal {
+        GroupState memory g = _state();
+        console2.log("--", label);
+        console2.log("   rounds posted / group PPS (1e18):", round, _pps(g));
+        console2.log("   Ethereum idle / in sGHO (GHO):", g.idleEth / UNIT, g.deployedEth / UNIT);
+        console2.log("   Base idle / in flight (GHO):", g.idleBase / UNIT, g.inTransit / UNIT);
+        console2.log("   supply Ethereum / Base (shares):", g.supplyEth / UNIT, g.supplyBase / UNIT);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             CURATOR ACTIONS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev `from` strategy bridges `amount` GHO to the `to` strategy through the real hook, Router and token pool
+    function _send(Member storage from, Member storage to, uint256 amount) internal returns (Vm.Log[] memory logs) {
+        _select(from);
+        uint256 fee = _quote(from, to, amount);
+        uint256 before = IERC20(from.asset).balanceOf(from.strategy);
+
+        vm.recordLogs();
+        _exec(from, from.ccipHook, _ccipData(from, to.strategy, to.selector, amount), from.ccipLeaf, 0, fee);
+        logs = vm.getRecordedLogs();
+
+        assertEq(before - IERC20(from.asset).balanceOf(from.strategy), amount, "GHO left the sending strategy");
+        assertEq(IERC20(from.asset).allowance(from.strategy, from.router), 0, "router allowance reset");
+        CcipV2Helper.Message memory s = _singleCcipSend(logs);
+        assertEq(s.sender, from.strategy, "sender is the sending strategy");
+        assertEq(s.tokenReceiver, to.strategy, "token receiver is the peer strategy");
+        assertEq(s.destChainSelector, to.selector, "destination chain");
+        assertEq(s.sourceToken, from.asset, "source token");
+        assertEq(s.destToken, to.asset, "destination token");
+        assertEq(s.amount, amount, "amount");
+        inTransit += amount;
+    }
+
+    function _deliver(Member storage from, Member storage to, Vm.Log[] memory logs, uint256 amount) internal {
+        _select(to);
+        uint256 before = IERC20(to.asset).balanceOf(to.strategy);
+        _select(from);
+        address onRamp = ICCIPRouterRamps(from.router).getOnRamp(to.selector);
+        _deliverCcip(logs, onRamp, to.fork, to.router, to.selector);
+        vm.warp(clock);
+        assertEq(IERC20(to.asset).balanceOf(to.strategy) - before, amount, "peer strategy credited");
+        inTransit -= amount;
+    }
+
+    function _deployToSgho(uint256 amount) internal {
+        _select(eth);
+        uint256 minShares = IERC4626(SGHO).previewDeposit(amount);
+        _exec(eth, DEPOSIT_4626_HOOK, _sghoDepositData(amount), ETH_LEAF_DEPOSIT, minShares, 0);
+        assertEq(IERC20(GHO_ETH).allowance(eth.strategy, SGHO), 0, "sGHO allowance reset");
+    }
+
+    function _withdrawFromSgho(uint256 assets) internal {
+        _select(eth);
+        uint256 shares = IERC4626(SGHO).previewWithdraw(assets);
+        uint256 before = IERC20(GHO_ETH).balanceOf(eth.strategy);
+        _exec(eth, REDEEM_4626_HOOK, _sghoRedeemData(shares), ETH_LEAF_REDEEM, IERC4626(SGHO).previewRedeem(shares), 0);
+        assertGe(IERC20(GHO_ETH).balanceOf(eth.strategy) - before, assets, "GHO back from sGHO");
+    }
+
+    function _exec(
+        Member storage m,
+        address hook,
+        bytes memory data,
+        uint256 leafIndex,
+        uint256 minOut,
+        uint256 value
+    )
+        internal
+    {
+        IGroupStrategy.ExecuteArgs memory a;
+        a.hooks = _one(hook);
+        a.hookCalldata = new bytes[](1);
+        a.hookCalldata[0] = data;
+        a.expectedAssetsOrSharesOut = _oneUint(minOut);
+        a.globalProofs = new bytes32[][](1);
+        a.strategyProofs = new bytes32[][](1);
+        a.strategyProofs[0] = _proof(m.leaves, leafIndex);
+        vm.prank(operator);
+        IGroupStrategy(m.strategy).executeHooks{ value: value }(a);
+    }
+
+    /// @dev External wrapper so a test can `expectRevert` the strategy call itself (the fork must be selected)
+    function execExternal(
+        bool onEth,
+        address hook,
+        bytes calldata data,
+        uint256 leafIndex,
+        uint256 minOut,
+        uint256 value
+    )
+        external
+    {
+        _exec(onEth ? eth : base, hook, data, leafIndex, minOut, value);
+    }
+
+    function _executeCadenceExpiry(Member storage m) internal {
+        _select(m);
+        vm.prank(manager);
+        IGroupStrategy(m.strategy).managePPSExpiration(IGroupStrategy.PPSExpirationAction.Execute, 0);
+        assertEq(IGroupStrategy(m.strategy).ppsExpiration(), CADENCE, "expiry = cadence");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               LP ACTIONS
+    //////////////////////////////////////////////////////////////*/
+    function _deposit(Member storage m, address who, uint256 assets) internal returns (uint256 shares) {
+        _select(m);
+        deal(m.asset, who, IERC20(m.asset).balanceOf(who) + assets);
+        vm.startPrank(who);
+        IERC20(m.asset).approve(m.vault, assets);
+        shares = IERC4626(m.vault).deposit(assets, who);
+        vm.stopPrank();
+    }
+
+    function _requestRedeem(Member storage m, address who, uint256 shares) internal {
+        _select(m);
+        vm.prank(who);
+        IGroupVault(m.vault).requestRedeem(shares, who, who);
+        assertEq(IGroupStrategy(m.strategy).pendingRedeemRequest(who), shares, "request recorded");
+    }
+
+    function _fulfil(Member storage m, address who, uint256 assetsOut) internal {
+        _select(m);
+        vm.prank(operator);
+        IGroupStrategy(m.strategy).fulfillRedeemRequests(_one(who), _oneUint(assetsOut));
+        assertEq(IGroupStrategy(m.strategy).claimableWithdraw(who), assetsOut, "claimable");
+    }
+
+    function _expectFulfilRevert(Member storage m, address who, uint256 assetsOut, bytes4 err) internal {
+        _select(m);
+        vm.prank(operator);
+        vm.expectRevert(err);
+        IGroupStrategy(m.strategy).fulfillRedeemRequests(_one(who), _oneUint(assetsOut));
+    }
+
+    function _claim(Member storage m, address who, uint256 assets) internal returns (uint256 received) {
+        _select(m);
+        uint256 before = IERC20(m.asset).balanceOf(who);
+        vm.prank(who);
+        IERC4626(m.vault).withdraw(assets, who, who);
+        received = IERC20(m.asset).balanceOf(who) - before;
+        assertEq(IGroupStrategy(m.strategy).claimableWithdraw(who), 0, "nothing left to claim");
+    }
+
+    function _expectClaimRevert(Member storage m, address who) internal {
+        _select(m);
+        vm.prank(who);
+        vm.expectRevert();
+        IERC4626(m.vault).withdraw(1, who, who);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                HELPERS
+    //////////////////////////////////////////////////////////////*/
+    function _tick(uint256 dt) internal {
+        clock += dt;
+        _warpAll();
+    }
+
+    /// @dev Selects the member's fork on the shared clock. A fork's warped time does not survive the per-test
+    ///      state restore or a switch made by the relay helper, so every switch re-applies it
+    function _select(Member storage m) internal {
+        vm.selectFork(m.fork);
+        vm.warp(clock);
+    }
+
+    function _warpAll() internal {
+        uint256 active = vm.activeFork();
+        _select(eth);
+        _select(base);
+        vm.selectFork(active);
+        vm.warp(clock);
+    }
+
+    function _sghoDepositData(uint256 amount) internal pure returns (bytes memory) {
+        return abi.encodePacked(bytes32(0), SGHO, GHO_ETH, amount, false);
+    }
+
+    function _sghoRedeemData(uint256 shares) internal view returns (bytes memory) {
+        return abi.encodePacked(bytes32(0), SGHO, eth.strategy, shares, false);
+    }
+
+    function _ccipData(
+        Member storage from,
+        address receiver,
+        uint64 selector,
+        uint256 amount
+    )
+        internal
+        view
+        returns (bytes memory)
+    {
+        return abi.encodePacked(uint256(0), address(0), from.asset, amount, selector, receiver, MAX_FEE, false);
+    }
+
+    /// @dev The router's quote for the message the hook builds, on the selected fork
+    function _quote(Member storage from, Member storage to, uint256 amount) internal view returns (uint256) {
+        Client.EVMTokenAmount[] memory tokenAmounts = new Client.EVMTokenAmount[](1);
+        tokenAmounts[0] = Client.EVMTokenAmount({ token: from.asset, amount: amount });
+        return IRouterClient(from.router)
+            .getFee(
+                to.selector,
+                Client.EVM2AnyMessage({
+                    receiver: abi.encode(to.strategy),
+                    data: "",
+                    tokenAmounts: tokenAmounts,
+                    feeToken: address(0),
+                    extraArgs: Client._argsToBytes(
+                        Client.GenericExtraArgsV2({ gasLimit: 0, allowOutOfOrderExecution: true })
+                    )
+                })
+            );
+    }
+
+    function _proposeRoot(Member storage m) internal {
+        _select(m);
+        vm.prank(manager);
+        IGroupAggregator(SV_AGGREGATOR).proposeStrategyHooksRoot(m.strategy, _root(m.leaves));
+    }
+
+    function _executeRoot(Member storage m) internal {
+        _select(m);
+        IGroupAggregator agg = IGroupAggregator(SV_AGGREGATOR);
+        agg.executeStrategyHooksRootUpdate(m.strategy);
+        assertEq(agg.getStrategyHooksRoot(m.strategy), _root(m.leaves), "root installed");
+    }
+
+    /// @dev == SuperVaultAggregator._createLeaf over the hook's own `inspect` output
+    function _leafOf(address hook, bytes memory data) internal view returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(hook, IGroupHookInspect(hook).inspect(data)))));
+    }
+
+    function _root(bytes32[] memory layer) internal pure returns (bytes32) {
+        while (layer.length > 1) {
+            layer = _next(layer);
+        }
+        return layer[0];
+    }
+
+    function _next(bytes32[] memory layer) internal pure returns (bytes32[] memory n) {
+        n = new bytes32[]((layer.length + 1) / 2);
+        for (uint256 i; i < n.length; ++i) {
+            uint256 l = 2 * i;
+            if (l + 1 < layer.length) {
+                (bytes32 a, bytes32 b) = layer[l] < layer[l + 1] ? (layer[l], layer[l + 1]) : (layer[l + 1], layer[l]);
+                n[i] = keccak256(abi.encodePacked(a, b));
+            } else {
+                n[i] = layer[l];
+            }
+        }
+    }
+
+    function _proof(bytes32[] memory layer, uint256 index) internal pure returns (bytes32[] memory proof) {
+        bytes32[] memory buf = new bytes32[](16);
+        uint256 k;
+        while (layer.length > 1) {
+            uint256 sibling = index ^ 1;
+            if (sibling < layer.length) buf[k++] = layer[sibling];
+            layer = _next(layer);
+            index /= 2;
+        }
+        proof = new bytes32[](k);
+        for (uint256 i; i < k; ++i) {
+            proof[i] = buf[i];
+        }
+    }
+
+    function _one(address a) internal pure returns (address[] memory r) {
+        r = new address[](1);
+        r[0] = a;
+    }
+
+    function _oneUint(uint256 a) internal pure returns (uint256[] memory r) {
+        r = new uint256[](1);
+        r[0] = a;
+    }
+}
+
+/// @title CrossChainVaultGroupEthBaseFork
+/// @notice The group with fees off and no minimum interval between rounds, so each test isolates one mechanism: the
+///         shared PPS, in-flight GHO, Base redemptions, a missed round and the bridge leaf
+contract CrossChainVaultGroupEthBaseFork is CrossChainVaultGroupBase {
     /*//////////////////////////////////////////////////////////////
                                  TESTS
     //////////////////////////////////////////////////////////////*/
@@ -562,359 +999,5 @@ contract CrossChainVaultGroupEthBaseFork is CCIPPigeonRelay {
         this.execExternal(false, base.ccipHook, toOtherChain, base.ccipLeaf, 0, MAX_FEE);
 
         assertEq(IERC20(GHO_BASE).balanceOf(base.strategy), 5000 * UNIT, "nothing left Base");
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                          VALIDATOR / GROUP HARNESS
-    //////////////////////////////////////////////////////////////*/
-
-    /// @dev Round 0 plus 10,000 GHO on Ethereum (alice) and 5,000 GHO on Base (bob)
-    function _seed() internal {
-        _postRound();
-        _deposit(eth, alice, 10_000 * UNIT);
-        _deposit(base, bob, 5000 * UNIT);
-    }
-
-    /// @dev What the validators would read: idle GHO on both strategies, the sGHO position at its redeemable value,
-    ///      GHO in flight, and both share supplies. Restores the selected fork
-    function _state() internal returns (GroupState memory g) {
-        uint256 active = vm.activeFork();
-        _select(eth);
-        g.idleEth = IERC20(GHO_ETH).balanceOf(eth.strategy);
-        g.deployedEth = IERC4626(SGHO).convertToAssets(IERC20(SGHO).balanceOf(eth.strategy));
-        g.supplyEth = IERC20(eth.vault).totalSupply();
-        _select(base);
-        g.idleBase = IERC20(GHO_BASE).balanceOf(base.strategy);
-        g.supplyBase = IERC20(base.vault).totalSupply();
-        g.inTransit = inTransit;
-        vm.selectFork(active);
-        vm.warp(clock);
-    }
-
-    function _nav(GroupState memory g) internal pure returns (uint256) {
-        return g.idleEth + g.deployedEth + g.idleBase + g.inTransit;
-    }
-
-    function _pps(GroupState memory g) internal pure returns (uint256) {
-        uint256 supply = g.supplyEth + g.supplyBase;
-        return supply == 0 ? UNIT : _nav(g) * UNIT / supply;
-    }
-
-    /// @dev One group round: the same (pps, timestamp) signed for each member and relayed on its chain
-    function _postRound() internal returns (uint256 pps) {
-        if (clock <= lastRoundTs) _tick(1);
-        pps = _pps(_state());
-        _postRoundOn(eth, pps, clock);
-        _postRoundOn(base, pps, clock);
-        _select(eth);
-        uint256 onEth = IGroupStrategy(eth.strategy).getStoredPPS();
-        _select(base);
-        assertEq(IGroupStrategy(base.strategy).getStoredPPS(), onEth, "both members store the same PPS");
-        ++round;
-    }
-
-    /// @dev Signs (strategy, pps, ts, nonce) with the validator key and relays it through the real oracle
-    function _postRoundOn(Member storage m, uint256 pps, uint256 ts) internal {
-        _select(m);
-        IGroupPpsOracle oracle = IGroupPpsOracle(IGroupGovernor(SV_GOVERNOR).getActivePPSOracle());
-        bytes32 structHash = keccak256(
-            abi.encodePacked(oracle.UPDATE_PPS_TYPEHASH(), m.strategy, pps, ts, oracle.noncePerStrategy(m.strategy))
-        );
-        (uint8 v, bytes32 r, bytes32 s) =
-            vm.sign(VALIDATOR_KEY, MessageHashUtils.toTypedDataHash(oracle.domainSeparator(), structHash));
-
-        bytes[][] memory proofs = new bytes[][](1);
-        proofs[0] = new bytes[](1);
-        proofs[0][0] = abi.encodePacked(r, s, v);
-        oracle.updatePPS(
-            IGroupPpsOracle.UpdatePPSArgs({
-                strategies: _one(m.strategy), proofsArray: proofs, ppss: _oneUint(pps), timestamps: _oneUint(ts)
-            })
-        );
-
-        IGroupAggregator agg = IGroupAggregator(SV_AGGREGATOR);
-        assertEq(agg.getPPS(m.strategy), pps, "PPS stored");
-        assertEq(agg.getLastUpdateTimestamp(m.strategy), ts, "round timestamp stored");
-        assertFalse(agg.isStrategyPaused(m.strategy), "strategy not paused by the update");
-        if (ts > lastRoundTs) lastRoundTs = ts;
-    }
-
-    function _log(string memory label) internal {
-        GroupState memory g = _state();
-        console2.log("--", label);
-        console2.log("   rounds posted / group PPS (1e18):", round, _pps(g));
-        console2.log("   Ethereum idle / in sGHO (GHO):", g.idleEth / UNIT, g.deployedEth / UNIT);
-        console2.log("   Base idle / in flight (GHO):", g.idleBase / UNIT, g.inTransit / UNIT);
-        console2.log("   supply Ethereum / Base (shares):", g.supplyEth / UNIT, g.supplyBase / UNIT);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                             CURATOR ACTIONS
-    //////////////////////////////////////////////////////////////*/
-
-    /// @dev `from` strategy bridges `amount` GHO to the `to` strategy through the real hook, Router and token pool
-    function _send(Member storage from, Member storage to, uint256 amount) internal returns (Vm.Log[] memory logs) {
-        _select(from);
-        uint256 fee = _quote(from, to, amount);
-        uint256 before = IERC20(from.asset).balanceOf(from.strategy);
-
-        vm.recordLogs();
-        _exec(from, from.ccipHook, _ccipData(from, to.strategy, to.selector, amount), from.ccipLeaf, 0, fee);
-        logs = vm.getRecordedLogs();
-
-        assertEq(before - IERC20(from.asset).balanceOf(from.strategy), amount, "GHO left the sending strategy");
-        assertEq(IERC20(from.asset).allowance(from.strategy, from.router), 0, "router allowance reset");
-        CcipV2Helper.Message memory s = _singleCcipSend(logs);
-        assertEq(s.sender, from.strategy, "sender is the sending strategy");
-        assertEq(s.tokenReceiver, to.strategy, "token receiver is the peer strategy");
-        assertEq(s.destChainSelector, to.selector, "destination chain");
-        assertEq(s.sourceToken, from.asset, "source token");
-        assertEq(s.destToken, to.asset, "destination token");
-        assertEq(s.amount, amount, "amount");
-        inTransit += amount;
-    }
-
-    function _deliver(Member storage from, Member storage to, Vm.Log[] memory logs, uint256 amount) internal {
-        _select(to);
-        uint256 before = IERC20(to.asset).balanceOf(to.strategy);
-        _select(from);
-        address onRamp = ICCIPRouterRamps(from.router).getOnRamp(to.selector);
-        _deliverCcip(logs, onRamp, to.fork, to.router, to.selector);
-        vm.warp(clock);
-        assertEq(IERC20(to.asset).balanceOf(to.strategy) - before, amount, "peer strategy credited");
-        inTransit -= amount;
-    }
-
-    function _deployToSgho(uint256 amount) internal {
-        _select(eth);
-        uint256 minShares = IERC4626(SGHO).previewDeposit(amount);
-        _exec(eth, DEPOSIT_4626_HOOK, _sghoDepositData(amount), ETH_LEAF_DEPOSIT, minShares, 0);
-        assertEq(IERC20(GHO_ETH).allowance(eth.strategy, SGHO), 0, "sGHO allowance reset");
-    }
-
-    function _withdrawFromSgho(uint256 assets) internal {
-        _select(eth);
-        uint256 shares = IERC4626(SGHO).previewWithdraw(assets);
-        uint256 before = IERC20(GHO_ETH).balanceOf(eth.strategy);
-        _exec(eth, REDEEM_4626_HOOK, _sghoRedeemData(shares), ETH_LEAF_REDEEM, IERC4626(SGHO).previewRedeem(shares), 0);
-        assertGe(IERC20(GHO_ETH).balanceOf(eth.strategy) - before, assets, "GHO back from sGHO");
-    }
-
-    function _exec(
-        Member storage m,
-        address hook,
-        bytes memory data,
-        uint256 leafIndex,
-        uint256 minOut,
-        uint256 value
-    )
-        internal
-    {
-        IGroupStrategy.ExecuteArgs memory a;
-        a.hooks = _one(hook);
-        a.hookCalldata = new bytes[](1);
-        a.hookCalldata[0] = data;
-        a.expectedAssetsOrSharesOut = _oneUint(minOut);
-        a.globalProofs = new bytes32[][](1);
-        a.strategyProofs = new bytes32[][](1);
-        a.strategyProofs[0] = _proof(m.leaves, leafIndex);
-        vm.prank(manager);
-        IGroupStrategy(m.strategy).executeHooks{ value: value }(a);
-    }
-
-    /// @dev External wrapper so a test can `expectRevert` the strategy call itself (the fork must be selected)
-    function execExternal(
-        bool onEth,
-        address hook,
-        bytes calldata data,
-        uint256 leafIndex,
-        uint256 minOut,
-        uint256 value
-    )
-        external
-    {
-        _exec(onEth ? eth : base, hook, data, leafIndex, minOut, value);
-    }
-
-    function _executeCadenceExpiry(Member storage m) internal {
-        _select(m);
-        vm.prank(manager);
-        IGroupStrategy(m.strategy).managePPSExpiration(IGroupStrategy.PPSExpirationAction.Execute, 0);
-        assertEq(IGroupStrategy(m.strategy).ppsExpiration(), CADENCE, "expiry = cadence");
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                               LP ACTIONS
-    //////////////////////////////////////////////////////////////*/
-    function _deposit(Member storage m, address who, uint256 assets) internal returns (uint256 shares) {
-        _select(m);
-        deal(m.asset, who, IERC20(m.asset).balanceOf(who) + assets);
-        vm.startPrank(who);
-        IERC20(m.asset).approve(m.vault, assets);
-        shares = IERC4626(m.vault).deposit(assets, who);
-        vm.stopPrank();
-    }
-
-    function _requestRedeem(Member storage m, address who, uint256 shares) internal {
-        _select(m);
-        vm.prank(who);
-        IGroupVault(m.vault).requestRedeem(shares, who, who);
-        assertEq(IGroupStrategy(m.strategy).pendingRedeemRequest(who), shares, "request recorded");
-    }
-
-    function _fulfil(Member storage m, address who, uint256 assetsOut) internal {
-        _select(m);
-        vm.prank(manager);
-        IGroupStrategy(m.strategy).fulfillRedeemRequests(_one(who), _oneUint(assetsOut));
-        assertEq(IGroupStrategy(m.strategy).claimableWithdraw(who), assetsOut, "claimable");
-    }
-
-    function _expectFulfilRevert(Member storage m, address who, uint256 assetsOut, bytes4 err) internal {
-        _select(m);
-        vm.prank(manager);
-        vm.expectRevert(err);
-        IGroupStrategy(m.strategy).fulfillRedeemRequests(_one(who), _oneUint(assetsOut));
-    }
-
-    function _claim(Member storage m, address who, uint256 assets) internal returns (uint256 received) {
-        _select(m);
-        uint256 before = IERC20(m.asset).balanceOf(who);
-        vm.prank(who);
-        IERC4626(m.vault).withdraw(assets, who, who);
-        received = IERC20(m.asset).balanceOf(who) - before;
-        assertEq(IGroupStrategy(m.strategy).claimableWithdraw(who), 0, "nothing left to claim");
-    }
-
-    function _expectClaimRevert(Member storage m, address who) internal {
-        _select(m);
-        vm.prank(who);
-        vm.expectRevert();
-        IERC4626(m.vault).withdraw(1, who, who);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                                HELPERS
-    //////////////////////////////////////////////////////////////*/
-    function _tick(uint256 dt) internal {
-        clock += dt;
-        _warpAll();
-    }
-
-    /// @dev Selects the member's fork on the shared clock. A fork's warped time does not survive the per-test
-    ///      state restore or a switch made by the relay helper, so every switch re-applies it
-    function _select(Member storage m) internal {
-        vm.selectFork(m.fork);
-        vm.warp(clock);
-    }
-
-    function _warpAll() internal {
-        uint256 active = vm.activeFork();
-        _select(eth);
-        _select(base);
-        vm.selectFork(active);
-        vm.warp(clock);
-    }
-
-    function _sghoDepositData(uint256 amount) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes32(0), SGHO, GHO_ETH, amount, false);
-    }
-
-    function _sghoRedeemData(uint256 shares) internal view returns (bytes memory) {
-        return abi.encodePacked(bytes32(0), SGHO, eth.strategy, shares, false);
-    }
-
-    function _ccipData(
-        Member storage from,
-        address receiver,
-        uint64 selector,
-        uint256 amount
-    )
-        internal
-        view
-        returns (bytes memory)
-    {
-        return abi.encodePacked(uint256(0), address(0), from.asset, amount, selector, receiver, MAX_FEE, false);
-    }
-
-    /// @dev The router's quote for the message the hook builds, on the selected fork
-    function _quote(Member storage from, Member storage to, uint256 amount) internal view returns (uint256) {
-        Client.EVMTokenAmount[] memory tokenAmounts = new Client.EVMTokenAmount[](1);
-        tokenAmounts[0] = Client.EVMTokenAmount({ token: from.asset, amount: amount });
-        return IRouterClient(from.router)
-            .getFee(
-                to.selector,
-                Client.EVM2AnyMessage({
-                    receiver: abi.encode(to.strategy),
-                    data: "",
-                    tokenAmounts: tokenAmounts,
-                    feeToken: address(0),
-                    extraArgs: Client._argsToBytes(
-                        Client.GenericExtraArgsV2({ gasLimit: 0, allowOutOfOrderExecution: true })
-                    )
-                })
-            );
-    }
-
-    function _proposeRoot(Member storage m) internal {
-        _select(m);
-        vm.prank(manager);
-        IGroupAggregator(SV_AGGREGATOR).proposeStrategyHooksRoot(m.strategy, _root(m.leaves));
-    }
-
-    function _executeRoot(Member storage m) internal {
-        _select(m);
-        IGroupAggregator agg = IGroupAggregator(SV_AGGREGATOR);
-        agg.executeStrategyHooksRootUpdate(m.strategy);
-        assertEq(agg.getStrategyHooksRoot(m.strategy), _root(m.leaves), "root installed");
-    }
-
-    /// @dev == SuperVaultAggregator._createLeaf over the hook's own `inspect` output
-    function _leafOf(address hook, bytes memory data) internal view returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(hook, IGroupHookInspect(hook).inspect(data)))));
-    }
-
-    function _root(bytes32[] memory layer) internal pure returns (bytes32) {
-        while (layer.length > 1) {
-            layer = _next(layer);
-        }
-        return layer[0];
-    }
-
-    function _next(bytes32[] memory layer) internal pure returns (bytes32[] memory n) {
-        n = new bytes32[]((layer.length + 1) / 2);
-        for (uint256 i; i < n.length; ++i) {
-            uint256 l = 2 * i;
-            if (l + 1 < layer.length) {
-                (bytes32 a, bytes32 b) = layer[l] < layer[l + 1] ? (layer[l], layer[l + 1]) : (layer[l + 1], layer[l]);
-                n[i] = keccak256(abi.encodePacked(a, b));
-            } else {
-                n[i] = layer[l];
-            }
-        }
-    }
-
-    function _proof(bytes32[] memory layer, uint256 index) internal pure returns (bytes32[] memory proof) {
-        bytes32[] memory buf = new bytes32[](16);
-        uint256 k;
-        while (layer.length > 1) {
-            uint256 sibling = index ^ 1;
-            if (sibling < layer.length) buf[k++] = layer[sibling];
-            layer = _next(layer);
-            index /= 2;
-        }
-        proof = new bytes32[](k);
-        for (uint256 i; i < k; ++i) {
-            proof[i] = buf[i];
-        }
-    }
-
-    function _one(address a) internal pure returns (address[] memory r) {
-        r = new address[](1);
-        r[0] = a;
-    }
-
-    function _oneUint(uint256 a) internal pure returns (uint256[] memory r) {
-        r = new uint256[](1);
-        r[0] = a;
     }
 }
