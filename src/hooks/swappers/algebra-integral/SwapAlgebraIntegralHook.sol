@@ -5,6 +5,7 @@ import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { BytesLib } from "../../../vendor/BytesLib.sol";
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { HookSubTypes } from "../../../libraries/HookSubTypes.sol";
 import { HookDataUpdater } from "../../../libraries/HookDataUpdater.sol";
 import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
@@ -33,7 +34,14 @@ import { IAlgebraSwapRouter } from "../../../vendor/algebra-integral/IAlgebraSwa
 /// @notice         bool    usePrevHookAmount = _decodeBool(data, 188);
 /// @notice         uint256 payload_paramLength = BytesLib.toUint256(data, 189);
 /// @notice         bytes   payload           = BytesLib.slice(data, 221, payload_paramLength);
-contract SwapAlgebraIntegralHook is BaseHook, ISuperHookSwap, ISuperHookContextAware, ISuperHookInflowOutflow, ISuperHookOutflow {
+contract SwapAlgebraIntegralHook is
+    BaseHook,
+    SuperVaultSupplyPin,
+    ISuperHookSwap,
+    ISuperHookContextAware,
+    ISuperHookInflowOutflow,
+    ISuperHookOutflow
+{
     using BytesLib for bytes;
 
     /*//////////////////////////////////////////////////////////////
@@ -149,12 +157,14 @@ contract SwapAlgebraIntegralHook is BaseHook, ISuperHookSwap, ISuperHookContextA
 
     /// @inheritdoc BaseHook
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         _setOutAmount(IERC20(outputToken).balanceOf(account), account);
     }
 
     /// @inheritdoc BaseHook
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         uint256 finalBalance = IERC20(outputToken).balanceOf(account);
         uint256 initialBalance = getOutAmount(account);

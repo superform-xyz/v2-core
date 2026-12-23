@@ -8,6 +8,7 @@ import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
 
 // Superform
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { HookSubTypes } from "../../../libraries/HookSubTypes.sol";
 import { BytesLib } from "../../../vendor/BytesLib.sol";
 import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
@@ -42,6 +43,7 @@ import {
 /// @notice         bytes     payload          = BytesLib.slice(data, 221, payload_paramLength);
 contract SwapSushiSwapHook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -265,6 +267,7 @@ contract SwapSushiSwapHook is
     // ────────────────────────────────────────────────────────────
 
     function _preExecute(address prevHook, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         _setOutAmount(_getBalance(account, data), account);
         if (_decodeBool(data, SwapCalldataLayout.USE_PREV_HOOK_OFFSET)) {
             // Pin the execution amount before any venue call (see SUSHI_TRANSIENT_NAMESPACE).
@@ -277,6 +280,7 @@ contract SwapSushiSwapHook is
     /// @dev Enforces the header `outputMin`, scaled to the executed amount, on the account's real output delta,
     ///      independently of the two Sushi minimums carried in the signed calldata.
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         uint256 received = _getBalance(account, data) - getOutAmount(account);
         uint256 required = BytesLib.toUint256(data, SwapCalldataLayout.OUTPUT_MIN_OFFSET);
         if (_decodeBool(data, SwapCalldataLayout.USE_PREV_HOOK_OFFSET)) {

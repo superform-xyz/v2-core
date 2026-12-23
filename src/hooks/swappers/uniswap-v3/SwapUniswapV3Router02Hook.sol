@@ -8,6 +8,7 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 // Superform
 import { BytesLib } from "../../../vendor/BytesLib.sol";
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { HookSubTypes } from "../../../libraries/HookSubTypes.sol";
 import { HookDataUpdater } from "../../../libraries/HookDataUpdater.sol";
 import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
@@ -40,6 +41,7 @@ import { IV3SwapRouter } from "./interfaces/IV3SwapRouter.sol";
 /// @notice         bytes     payload          = BytesLib.slice(data, 221, payload_paramLength);
 contract SwapUniswapV3Router02Hook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -140,12 +142,14 @@ contract SwapUniswapV3Router02Hook is
 
     /// @inheritdoc BaseHook
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         _setOutAmount(IERC20(outputToken).balanceOf(account), account);
     }
 
     /// @inheritdoc BaseHook
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         uint256 finalBalance = IERC20(outputToken).balanceOf(account);
         uint256 initialBalance = getOutAmount(account);

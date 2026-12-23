@@ -10,6 +10,7 @@ import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
 import { BaseHook } from "../../BaseHook.sol";
 import { HookSubTypes } from "../../../libraries/HookSubTypes.sol";
 import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { ISuperHookSwap } from "../../../interfaces/ISuperHookSwap.sol";
 import {
     ISuperHookContextAware,
@@ -30,6 +31,10 @@ import {
 /// @dev No in-hook compliance check: the bStocks sanctions list can be invalidated wholesale in one
 ///      transaction, so it is not a trustworthy on-chain gate. A sanctioned account reverts on transfer
 ///      and the batch fails closed; the OMS screens pre-trade.
+/// @dev SUPPLY PIN (SUP-21772): the output is measured as the account's balance delta, so on a leg whose output
+///      is the SuperVault's own asset (bStock -> USDT on a USDT vault) a contract the route reaches could call
+///      `SuperVault.deposit` mid-swap and have the deposited cash counted as swap output. The vault's share
+///      supply is pinned in `_preExecute` and re-checked in `_postExecute`; a no-op for plain smart accounts.
 /// @dev See specs/liquidmesh-swap-hook/technical-spec.md ("Design decisions", "Attack surface analysis").
 /// @dev Payload: abi.encode(address to, bytes txData)
 /// @dev data has the following structure (standard 52-byte strategy header + Layer 1 + Layer 2):
@@ -45,6 +50,7 @@ import {
 /// @notice         bytes     payload             = BytesLib.slice(data, 221, payload_paramLength);
 contract ApproveAndSwapBinanceHook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -305,10 +311,12 @@ contract ApproveAndSwapBinanceHook is
     //////////////////////////////////////////////////////////////*/
 
     /// @inheritdoc BaseHook
-    /// @dev No totalSupply/rebase guard: the bStock BEP-677 multiplier is display-only and `balanceOf` is raw,
+    /// @dev No bStock totalSupply/rebase guard: the BEP-677 multiplier is display-only and `balanceOf` is raw,
     ///      so the balance delta is sound whatever happens to the multiplier mid-execution. See
-    ///      technical-spec.md "Token risks".
+    ///      technical-spec.md "Token risks". The pin below is on the SuperVault's SHARE supply, a different thing.
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
+
         // Per-transaction cap on the running sum, checked before any approval is granted.
         uint256 spent = _getTxSpent(account) + BytesLib.toUint256(data, SwapCalldataLayout.INPUT_AMOUNT_OFFSET);
         if (spent > MAX_INPUT_AMOUNT) revert INPUT_EXCEEDS_CAP();
@@ -322,6 +330,9 @@ contract ApproveAndSwapBinanceHook is
     /// @inheritdoc BaseHook
     /// @dev Validates the OUTCOME, not the opaque calldata (mutable diamond, no stable ABI).
     function _postExecute(address, address account, bytes calldata data) internal override {
+        // Before the measured delta is trusted: no vault shares were minted or burned mid-swap.
+        _requireVaultSupplyUnchanged(account);
+
         // Refuse to compare against a context that never took a snapshot (see SNAPSHOT_KEY).
         if (!_getSnapshotTaken(account)) revert SNAPSHOT_NOT_TAKEN();
         _setSnapshotTaken(account, false);

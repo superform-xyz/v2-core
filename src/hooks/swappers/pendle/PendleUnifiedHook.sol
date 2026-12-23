@@ -8,6 +8,7 @@ import { IERC20 } from "@openzeppelin/contracts/interfaces/IERC20.sol";
 
 // Superform
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import {
     ISuperHook,
     ISuperHookResult,
@@ -65,7 +66,14 @@ import { ISuperHookSwap } from "../../../interfaces/ISuperHookSwap.sol";
 /// @dev     validating these fields before signing, and (2) the Pendle Router V4's own protections during execution.
 /// @dev   - TokenInput.pendleSwap and TokenOutput.pendleSwap are intermediary swap aggregator addresses used by
 /// @dev     the Pendle Router internally. They are validated for non-zero when swapType != NONE but not whitelisted.
-contract PendleUnifiedHook is BaseHook, ISuperHookSwap, ISuperHookContextAware, ISuperHookInflowOutflow, ISuperHookOutflow {
+contract PendleUnifiedHook is
+    BaseHook,
+    SuperVaultSupplyPin,
+    ISuperHookSwap,
+    ISuperHookContextAware,
+    ISuperHookInflowOutflow,
+    ISuperHookOutflow
+{
 
     /*//////////////////////////////////////////////////////////////
                                  CONSTANTS
@@ -336,11 +344,13 @@ contract PendleUnifiedHook is BaseHook, ISuperHookSwap, ISuperHookContextAware, 
     //////////////////////////////////////////////////////////////*/
     /// @inheritdoc BaseHook
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         _setOutAmount(_getBalance(account, data), account);
     }
 
     /// @inheritdoc BaseHook
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         _setOutAmount(_getBalance(account, data) - getOutAmount(account), account);
         _setOutToken(BytesLib.toAddress(data, SwapCalldataLayout.OUTPUT_TOKEN_OFFSET), account);
     }
