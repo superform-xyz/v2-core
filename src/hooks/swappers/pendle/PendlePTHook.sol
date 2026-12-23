@@ -9,6 +9,7 @@ import { IERC165 } from "@openzeppelin/contracts/utils/introspection/IERC165.sol
 
 // Superform
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import {
     ISuperHook,
     ISuperHookResult,
@@ -76,6 +77,7 @@ import { IPendlePTHookResult } from "../../../interfaces/IPendlePTHookResult.sol
 /// @dev   - Signer is responsible for only submitting known-good market addresses
 contract PendlePTHook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -373,6 +375,7 @@ contract PendlePTHook is
     /// @dev Snapshots both the output-token balance (existing outAmount scratch) and the input-token
     ///      balance (new TradeResult scratch), so postExecute can derive both sides from real deltas.
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         _setOutAmount(_getBalance(account, data), account);
         _tstoreTrade(account, _TRADE_INPUT_PREBAL, _getInputBalance(account, data));
     }
@@ -382,6 +385,7 @@ contract PendlePTHook is
     ///      full IPendlePTHookResult.TradeResult (operation + market + input token/amount) so a
     ///      following record hook can read the correct PT amount for either trade direction.
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         uint256 outputAmount = _getBalance(account, data) - getOutAmount(account);
         _setOutAmount(outputAmount, account);
         address outputToken = BytesLib.toAddress(data, SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
