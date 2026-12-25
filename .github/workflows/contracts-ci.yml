@@ -1,12 +1,15 @@
 name: "Smart Contracts CI"
 
 permissions:
+  actions: read # to look up whether a commit already has a pull request run
   contents: write
   id-token: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-vnet-counter
-  cancel-in-progress: false
+  # A new push to a pull request replaces its unfinished run. Branch runs always finish, and so does the real
+  # run when the bot pushes a commit, because that commit's own run waits for approval.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.actor != 'github-actions[bot]' }}
 
 env:
   SEPOLIA_RPC_URL: ${{ secrets.SEPOLIA_RPC_URL }}
@@ -55,6 +58,8 @@ on:
 
 jobs:
   build:
+    outputs:
+      tested_by_pr: ${{ steps.duplicate.outputs.skip }}
     runs-on: "SuperformCore3"
     steps:
       - name: Mask Secrets
@@ -127,8 +132,22 @@ jobs:
           echo "## Build result" >> $GITHUB_STEP_SUMMARY
           echo "✅ Passed" >> $GITHUB_STEP_SUMMARY
 
+      # A push to feat/** with an open pull request starts two runs for the same commit. Let the pull request
+      # run do the testing. If the lookup fails, or there is no such run, the tests run here.
+      - name: "Check whether a pull request run covers this commit"
+        id: duplicate
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/feat/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/contracts-ci.yml/runs?event=pull_request&head_sha=$GITHUB_SHA" \
+            --jq '[.workflow_runs[] | select(.conclusion != "action_required" and .conclusion != "cancelled")] | length') || runs=0
+          echo "Pull request runs for this commit: $runs"
+          if [ "$runs" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+
   test:
     needs: ["build"]
+    if: needs.build.outputs.tested_by_pr != 'true'
     runs-on: "SuperformCore3"
     steps:
       - name: "Check out the repo"
@@ -363,7 +382,8 @@ jobs:
             exit 1
           fi
 
-  treasury-config-smoke-test:
+  # Both smoke tests share one job, because each needs the same setup and compile.
+  smoke-tests:
     runs-on: SuperformCore3
     needs: ["test"]
     # Informational: must not fail the run, but a failure must be visible — the step exits with the
@@ -422,7 +442,7 @@ jobs:
             echo "✅ **All networks passed treasury configuration validation**" >> $GITHUB_STEP_SUMMARY
           else
             echo "❌ **Treasury configuration smoke test FAILED (exit $EXIT_CODE)** — see the job log. This job is informational (continue-on-error), so the run is not blocked, but the failure is real." >> $GITHUB_STEP_SUMMARY
-            echo "::error title=Treasury configuration smoke test failed::exit $EXIT_CODE — see the treasury-config-smoke-test job log (networks without an RPC secret are skipped, not failed)"
+            echo "::error title=Treasury configuration smoke test failed::exit $EXIT_CODE — see the smoke-tests job log (networks without an RPC secret are skipped, not failed)"
           fi
           
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -434,47 +454,14 @@ jobs:
           # Propagate the real result (continue-on-error keeps the run green; the annotation above flags it).
           exit $EXIT_CODE
 
-  deployment-smoke-test:
-    runs-on: SuperformCore3
-    needs: ["test"]
-    # Informational: must not fail the run, but a failure must be visible — the step exits with the
-    # script's real exit code (job shows failed in the run graph) and emits an ::error annotation that
-    # surfaces in the PR checks regardless of how job-level continue-on-error is rendered.
-    continue-on-error: true
-    steps:
-      - name: "Check out the repo"
-        uses: "actions/checkout@v4"
-        with:
-          submodules: true
-
-      - name: "Install Foundry"
-        uses: "foundry-rs/foundry-toolchain@v1"
-        with:
-          version: "v1.4.4"
-
-      - name: "Install Foundry dependencies"
-        run: forge install
-
-      - name: "Install pnpm"
-        run: npm install -g pnpm@9.15.9
-
-      - name: "Install ModuleKit"
-        working-directory: ./lib/modulekit
-        run: pnpm install --frozen-lockfile
-
-      - name: "Install Safe7579"
-        working-directory: ./lib/safe7579
-        run: pnpm install --frozen-lockfile
-
-      - name: "Install Nexus"
-        working-directory: ./lib/nexus
-        run: yarn --frozen-lockfile
-
+      # The two checks are independent, so this one also runs when the treasury check fails.
       - name: "Make deployment smoke test script executable"
+        if: ${{ !cancelled() }}
         run: chmod +x ./script/run/test/smoke_test_deployment.sh
 
       - name: "Run deployment smoke tests"
         id: deployment-smoke-test
+        if: ${{ !cancelled() }}
         run: |
           echo "## Deployment Smoke Test Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -493,7 +480,7 @@ jobs:
             echo "✅ **All contracts verified on-chain**" >> $GITHUB_STEP_SUMMARY
           else
             echo "❌ **Deployment smoke test FAILED (exit $EXIT_CODE)** — see the job log. This job is informational (continue-on-error), so the run is not blocked, but the failure is real." >> $GITHUB_STEP_SUMMARY
-            echo "::error title=Deployment smoke test failed::exit $EXIT_CODE — see the deployment-smoke-test job log (networks without an RPC secret are skipped, not failed)"
+            echo "::error title=Deployment smoke test failed::exit $EXIT_CODE — see the smoke-tests job log (networks without an RPC secret are skipped, not failed)"
           fi
 
           echo "" >> $GITHUB_STEP_SUMMARY
