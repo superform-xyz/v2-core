@@ -285,12 +285,25 @@ contract RFLRHooksInvariantTest is Test {
         targetContract(address(handler));
     }
 
+    /// @notice Checks all seven invariants after every call
+    /// @dev One campaign for all of them. CI fixes the fuzz seed, so separate `invariant_` functions replayed the
+    ///      same call sequence seven times. Each assertion message names its invariant.
+    function invariant_rflrHooks() public view {
+        _checkINV1_outAmountMatchesActualDelta();
+        _checkINV2_assetCorrectlySet();
+        _checkINV3_buildReturnsThreeExecutions();
+        _checkINV4_hookFlowsNeverRevert();
+        _checkINV5_hookTypeIsNonaccounting();
+        _checkINV6_inspectReturnsRNat();
+        _checkINV7_multiActorIsolation();
+    }
+
     /*//////////////////////////////////////////////////////////////
                 INV-1: outAmount == actual balance delta
     //////////////////////////////////////////////////////////////*/
 
     /// @notice For all actors: outAmount from hook must equal the actual token balance change
-    function invariant_INV1_outAmountMatchesActualDelta() public view {
+    function _checkINV1_outAmountMatchesActualDelta() internal view {
         for (uint256 i; i < actors.length; ++i) {
             address a = actors[i];
 
@@ -313,7 +326,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice After claim, asset == RNAT; after withdraw, asset == WFLR
-    function invariant_INV2_assetCorrectlySet() public view {
+    function _checkINV2_assetCorrectlySet() internal view {
         for (uint256 i; i < actors.length; ++i) {
             address a = actors[i];
 
@@ -334,7 +347,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice build() must always return pre + 1 hook operation + post = 3 executions
-    function invariant_INV3_buildReturnsThreeExecutions() public view {
+    function _checkINV3_buildReturnsThreeExecutions() internal view {
         if (handler.ghost_totalClaims() > 0) {
             assertEq(handler.ghost_lastClaimBuildLength(), 3, "INV-3 claim: build must return 3 executions");
         }
@@ -348,7 +361,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice The hook flow must never revert -- including balance-decrease scenarios
-    function invariant_INV4_hookFlowsNeverRevert() public view {
+    function _checkINV4_hookFlowsNeverRevert() internal view {
         assertEq(handler.ghost_totalClaimReverts(), 0, "INV-4: claim hook should never revert");
         assertEq(handler.ghost_totalWithdrawReverts(), 0, "INV-4: withdraw hook should never revert");
     }
@@ -358,7 +371,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Both hooks must be NONACCOUNTING type
-    function invariant_INV5_hookTypeIsNonaccounting() public view {
+    function _checkINV5_hookTypeIsNonaccounting() internal view {
         assertEq(
             uint256(claimHook.hookType()),
             uint256(ISuperHook.HookType.NONACCOUNTING),
@@ -376,7 +389,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice inspect() must return abi.encodePacked(RNAT) for both hooks
-    function invariant_INV6_inspectReturnsRNat() public view {
+    function _checkINV6_inspectReturnsRNat() internal view {
         bytes memory expected = abi.encodePacked(address(rNat));
         assertEq(claimHook.inspect(""), expected, "INV-6: ClaimRFLRHook.inspect must return RNAT");
         assertEq(withdrawHook.inspect(""), expected, "INV-6: WithdrawRFLRHook.inspect must return RNAT");
@@ -387,7 +400,7 @@ contract RFLRHooksInvariantTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice One actor's claim/withdraw must not affect another actor's outAmount
-    function invariant_INV7_multiActorIsolation() public view {
+    function _checkINV7_multiActorIsolation() internal view {
         for (uint256 i; i < actors.length; ++i) {
             for (uint256 j = i + 1; j < actors.length; ++j) {
                 address a = actors[i];
