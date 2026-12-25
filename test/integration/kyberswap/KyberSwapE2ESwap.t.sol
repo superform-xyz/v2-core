@@ -137,6 +137,11 @@ contract KyberSwapE2ESwap is Test, Constants, KyberSwapAPIParser, OdosAPIParser 
         }
     }
 
+    /// @dev Wait before asking a rate-limited API again: 2, 4, 8, then 16 seconds. No wait after the last attempt.
+    function _backOff(uint256 attempt) internal {
+        if (attempt + 1 < MAX_RETRIES) vm.sleep(2000 << attempt);
+    }
+
     /*//////////////////////////////////////////////////////////////
                 E2E: USDC -> WETH via ApproveAndSwapHook
     //////////////////////////////////////////////////////////////*/
@@ -154,6 +159,7 @@ contract KyberSwapE2ESwap is Test, Constants, KyberSwapAPIParser, OdosAPIParser 
             if (txData_.length == 0) {
                 console2.log("Attempt", attempt, "- KyberSwap API call failed (rate-limit/transient), retrying...");
                 vm.revertToState(snap);
+                _backOff(attempt);
                 continue;
             }
             console2.log("Attempt", attempt, "- Expected WETH out:", expectedOut);
@@ -218,6 +224,7 @@ contract KyberSwapE2ESwap is Test, Constants, KyberSwapAPIParser, OdosAPIParser 
             if (txData_.length == 0) {
                 console2.log("Attempt", attempt, "- KyberSwap API call failed (rate-limit/transient), retrying...");
                 vm.revertToState(snap);
+                _backOff(attempt);
                 continue;
             }
             console2.log("Attempt", attempt, "- Expected USDC out:", expectedOut);
@@ -288,6 +295,7 @@ contract KyberSwapE2ESwap is Test, Constants, KyberSwapAPIParser, OdosAPIParser 
             if (txData_.length == 0) {
                 console2.log("Attempt", attempt, "- KyberSwap API call failed (rate-limit/transient), retrying...");
                 vm.revertToState(snap);
+                _backOff(attempt);
                 continue;
             }
             console2.log("Attempt", attempt, "- Expected USDC out:", expectedOut);
@@ -357,6 +365,7 @@ contract KyberSwapE2ESwap is Test, Constants, KyberSwapAPIParser, OdosAPIParser 
             if (txData_.length == 0) {
                 console2.log("Attempt", attempt, "- KyberSwap API call failed (rate-limit/transient), retrying...");
                 vm.revertToState(snap);
+                _backOff(attempt);
                 continue;
             }
             console2.log("Attempt", attempt, "- Expected WETH out (for 1000 USDC):", expectedOut);
