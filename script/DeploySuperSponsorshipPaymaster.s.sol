@@ -21,7 +21,7 @@ contract DeploySuperSponsorshipPaymaster is DeployV2Base {
     /// @notice The SuperSponsorshipPaymaster.VERSION the locked artifacts were regenerated from.
     ///         Deployment verification reverts if the deployed contract reports anything else.
     ///         Bump together with the contract's VERSION.
-    uint256 internal constant EXPECTED_VERSION = 7;
+    uint256 internal constant EXPECTED_VERSION = 8;
 
     /// @notice SuperVaultAggregator address, used by the paymaster to authorize a strategy's primary manager
     ///         for self-withdrawal. Canonical across prod chains; staging deploys a separate instance.

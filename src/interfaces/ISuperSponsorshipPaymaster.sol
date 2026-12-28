@@ -39,6 +39,7 @@ interface ISuperSponsorshipPaymaster {
     error UNAUTHORIZED_SENDER();
     error INVALID_CALLDATA();
     error NOT_PRIMARY_MANAGER();
+    error INVALID_MAX_GAS_PER_OP();
 
     /*//////////////////////////////////////////////////////////////
                                 EVENTS
@@ -53,6 +54,7 @@ interface ISuperSponsorshipPaymaster {
     event StrategyUnpaused(address indexed strategy);
     event MaxSingleOpCostSet(address indexed strategy, uint128 maxCost);
     event PostOpGasOverheadSet(uint256 overhead);
+    event MaxGasPerOpSet(uint256 maxGas);
     event AllowedSenderSet(address indexed strategy, address indexed sender);
     event GlobalPauseSet(bool paused);
     event ETHSwept(address indexed to, uint256 amount);
@@ -132,10 +134,15 @@ interface ISuperSponsorshipPaymaster {
                         ADMIN (DEFAULT_ADMIN_ROLE)
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Set the gas overhead for postOp cost estimation.
+    /// @notice Set the EntryPoint bookkeeping slack added to the postOp debit bound.
     ///         Must be within [MIN_POST_OP_OVERHEAD, MAX_POST_OP_GAS_OVERHEAD].
-    /// @param overhead Gas units to add to actualGasCost in postOp
+    /// @param overhead Gas units added on top of the postOp gas limit and the unused-gas penalty bound
     function setPostOpGasOverhead(uint256 overhead) external;
+
+    /// @notice Set the UserOp gas cap (sum of all five gas limits) applied to strategies without maxSingleOpCost.
+    ///         Must be <= MAX_GAS_PER_OP_LIMIT; 0 resets to DEFAULT_MAX_GAS.
+    /// @param maxGas Gas units, or 0 for the default
+    function setMaxGasPerOp(uint256 maxGas) external;
 
     /// @notice Set global pause state for all strategies
     /// @param paused Whether to pause
@@ -174,8 +181,12 @@ interface ISuperSponsorshipPaymaster {
     /// @notice Unallocated ETH in the EntryPoint deposit
     function unallocatedBalance() external view returns (uint256);
 
-    /// @notice Gas overhead added in postOp
+    /// @notice EntryPoint bookkeeping slack (gas units) added to the postOp debit bound
     function postOpGasOverhead() external view returns (uint256);
+
+    /// @notice UserOp gas cap in force (sum of all five gas limits) for strategies without maxSingleOpCost:
+    ///         the admin-set value, or DEFAULT_MAX_GAS when unset
+    function maxGasPerOp() external view returns (uint256);
 
     /// @notice Get the per-strategy allowed sender (must be non-zero for UserOps to be accepted)
     /// @param strategy The strategy address

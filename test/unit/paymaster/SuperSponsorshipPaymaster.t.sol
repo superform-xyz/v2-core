@@ -113,7 +113,7 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
     function test_Constructor_SetsDefaultPostOpOverhead() public view {
         assertEq(paymaster.postOpGasOverhead(), paymaster.MIN_POST_OP_OVERHEAD());
-        assertEq(paymaster.postOpGasOverhead(), 40_000);
+        assertEq(paymaster.postOpGasOverhead(), 10_000);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -658,14 +658,14 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         paymaster.fundStrategy{ value: 10 ether }(strategy1);
 
         PackedUserOperation memory userOp = _createUserOp(strategy1);
-        uint256 maxCost = 2 ether;
+        uint256 maxCost = 1.5 ether;
 
         vm.prank(address(mockEntryPoint));
         paymaster.validatePaymasterUserOp(userOp, bytes32(0), maxCost);
 
         // Balance should be reduced by maxCost after validation
-        assertEq(paymaster.getStrategyBudget(strategy1).balance, 8 ether);
-        assertEq(paymaster.totalAllocated(), 8 ether);
+        assertEq(paymaster.getStrategyBudget(strategy1).balance, 8.5 ether);
+        assertEq(paymaster.totalAllocated(), 8.5 ether);
     }
 
     function test_ValidatePaymasterUserOp_BundleOverCommitmentPrevented() public {
@@ -765,9 +765,9 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
         PackedUserOperation memory userOp = _createUserOp(strategy1);
 
-        // DEFAULT_MAX_GAS * maxFeePerGas = 4_000_000 * 500 gwei = 2 ether — at boundary, should pass
+        // DEFAULT_MAX_GAS * maxFeePerGas = 3_000_000 * 500 gwei = 1.5 ether — at boundary, should pass
         vm.prank(address(mockEntryPoint));
-        (, uint256 validationData) = paymaster.validatePaymasterUserOp(userOp, bytes32(0), 2 ether);
+        (, uint256 validationData) = paymaster.validatePaymasterUserOp(userOp, bytes32(0), 1.5 ether);
         assertEq(validationData, 0);
     }
 
@@ -829,9 +829,11 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
         uint256 actualGasCost = 0.01 ether;
         uint256 actualUserOpFeePerGas = 10 gwei;
-        uint256 expectedCost = actualGasCost + (50_000 * actualUserOpFeePerGas);
+        // 1M gas so far - 250k preOp limit = 750k used > 200k execution limit: no penalty bound.
+        // untracked bound = postOpGasLimit 50k + penalty 0 + overhead 50k
+        uint256 expectedCost = actualGasCost + ((50_000 + 50_000) * actualUserOpFeePerGas);
 
-        bytes memory context = _validateOp(strategy1, 2 ether);
+        bytes memory context = _validateOp(strategy1, 1.5 ether);
 
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, context, actualGasCost, actualUserOpFeePerGas);
@@ -845,12 +847,13 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         vm.prank(funder);
         paymaster.fundStrategy{ value: 10 ether }(strategy1);
 
-        // Default overhead is MIN_POST_OP_OVERHEAD (40_000)
+        // Default overhead is MIN_POST_OP_OVERHEAD (10_000)
+        // untracked bound = postOpGasLimit 50k + penalty 0 (execution limit fully used) + overhead 10k
         uint256 actualGasCost = 0.01 ether;
         uint256 actualUserOpFeePerGas = 10 gwei;
-        uint256 expectedCost = actualGasCost + (40_000 * actualUserOpFeePerGas);
+        uint256 expectedCost = actualGasCost + ((50_000 + 10_000) * actualUserOpFeePerGas);
 
-        bytes memory context = _validateOp(strategy1, 2 ether);
+        bytes memory context = _validateOp(strategy1, 1.5 ether);
 
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, context, actualGasCost, actualUserOpFeePerGas);
@@ -1135,8 +1138,8 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
     function test_SetPostOpGasOverhead_AcceptsMinValue() public {
         vm.prank(admin);
-        paymaster.setPostOpGasOverhead(40_000);
-        assertEq(paymaster.postOpGasOverhead(), 40_000);
+        paymaster.setPostOpGasOverhead(10_000);
+        assertEq(paymaster.postOpGasOverhead(), 10_000);
     }
 
     function test_SetPostOpGasOverhead_AcceptsMaxValue() public {
@@ -1145,10 +1148,66 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         assertEq(paymaster.postOpGasOverhead(), 500_000);
     }
 
+    function test_MaxGasPerOp_DefaultsTo3M() public view {
+        assertEq(paymaster.DEFAULT_MAX_GAS(), 3_000_000);
+        assertEq(paymaster.maxGasPerOp(), 3_000_000);
+    }
+
+    function test_SetMaxGasPerOp_ChangesTheDefaultCap() public {
+        vm.prank(funder);
+        paymaster.fundStrategy{ value: 10 ether }(strategy1);
+
+        // 1.5 ether + 1 is above 3M * 500 gwei: rejected under the default
+        PackedUserOperation memory userOp = _createUserOp(strategy1);
+        vm.prank(address(mockEntryPoint));
+        vm.expectRevert(ISuperSponsorshipPaymaster.EXCEEDS_SINGLE_OP_CAP.selector);
+        paymaster.validatePaymasterUserOp(userOp, bytes32(0), 1.5 ether + 1);
+
+        vm.expectEmit(false, false, false, true);
+        emit ISuperSponsorshipPaymaster.MaxGasPerOpSet(4_000_000);
+        vm.prank(admin);
+        paymaster.setMaxGasPerOp(4_000_000);
+        assertEq(paymaster.maxGasPerOp(), 4_000_000);
+
+        // 4M * 500 gwei = 2 ether now passes
+        vm.prank(address(mockEntryPoint));
+        (, uint256 validationData) = paymaster.validatePaymasterUserOp(userOp, bytes32(0), 2 ether);
+        assertEq(validationData, 0);
+    }
+
+    function test_SetMaxGasPerOp_ZeroResetsToDefault() public {
+        vm.startPrank(admin);
+        paymaster.setMaxGasPerOp(1_000_000);
+        assertEq(paymaster.maxGasPerOp(), 1_000_000);
+        paymaster.setMaxGasPerOp(0);
+        vm.stopPrank();
+        assertEq(paymaster.maxGasPerOp(), paymaster.DEFAULT_MAX_GAS());
+    }
+
+    function test_SetMaxGasPerOp_RevertsAboveLimit() public {
+        uint256 limit = paymaster.MAX_GAS_PER_OP_LIMIT();
+        vm.prank(admin);
+        vm.expectRevert(ISuperSponsorshipPaymaster.INVALID_MAX_GAS_PER_OP.selector);
+        paymaster.setMaxGasPerOp(limit + 1);
+
+        vm.prank(admin);
+        paymaster.setMaxGasPerOp(limit);
+        assertEq(paymaster.maxGasPerOp(), limit);
+    }
+
+    function test_SetMaxGasPerOp_RevertsNonAdmin() public {
+        bytes32 adminRole = paymaster.DEFAULT_ADMIN_ROLE();
+        vm.prank(manager);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, manager, adminRole)
+        );
+        paymaster.setMaxGasPerOp(2_000_000);
+    }
+
     function test_SetPostOpGasOverhead_RevertsBelowMinimum() public {
         vm.prank(admin);
         vm.expectRevert(ISuperSponsorshipPaymaster.POST_OP_OVERHEAD_BELOW_MINIMUM.selector);
-        paymaster.setPostOpGasOverhead(39_999);
+        paymaster.setPostOpGasOverhead(9999);
     }
 
     function test_SetPostOpGasOverhead_RevertsExceedsMax() public {
@@ -1436,7 +1495,7 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         vm.prank(funder);
         paymaster.fundStrategy{ value: 5 ether }(strategy1);
 
-        bytes memory context = _validateOp(strategy1, 2 ether);
+        bytes memory context = _validateOp(strategy1, 1.5 ether);
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, context, 1 ether, 0);
 
@@ -1547,7 +1606,7 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         vm.stopPrank();
 
         // Debit strategy1
-        bytes memory ctx1 = _validateOp(strategy1, 2 ether);
+        bytes memory ctx1 = _validateOp(strategy1, 1.5 ether);
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, ctx1, 1 ether, 0);
 
@@ -1775,7 +1834,8 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
         uint256 actualGasCost = 0.5 ether;
         uint256 feePerGas = 100 gwei;
-        uint256 expectedCost = actualGasCost + (100_000 * feePerGas);
+        // untracked bound = postOpGasLimit 50k + penalty 0 (execution limit fully used) + overhead 100k
+        uint256 expectedCost = actualGasCost + ((50_000 + 100_000) * feePerGas);
 
         bytes memory context = _validateOp(strategy1, 10 ether);
 
@@ -1807,7 +1867,9 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         paymaster.setPostOpGasOverhead(50_000);
 
         uint256 feePerGas = 10 gwei;
-        uint256 expectedCost = 50_000 * feePerGas;
+        // Nothing used: the whole 200k execution limit is unused, penalty bound = 20k.
+        // untracked bound = postOpGasLimit 50k + penalty 20k + overhead 50k
+        uint256 expectedCost = (50_000 + 20_000 + 50_000) * feePerGas;
 
         bytes memory context = _validateOp(strategy1, 1 ether);
 
@@ -1865,17 +1927,17 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         paymaster.fundStrategy{ value: 10 ether }(strategy1);
 
         // Op 1: validate + postOp
-        bytes memory ctx1 = _validateOp(strategy1, 2 ether);
+        bytes memory ctx1 = _validateOp(strategy1, 1.5 ether);
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, ctx1, 0.05 ether, 0);
 
         // Op 2: validate + postOp
-        bytes memory ctx2 = _validateOp(strategy1, 2 ether);
+        bytes memory ctx2 = _validateOp(strategy1, 1.5 ether);
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, ctx2, 0.03 ether, 0);
 
         // Op 3: validate + postOp
-        bytes memory ctx3 = _validateOp(strategy1, 2 ether);
+        bytes memory ctx3 = _validateOp(strategy1, 1.5 ether);
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, ctx3, 0.07 ether, 0);
 
@@ -2182,8 +2244,8 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         paymaster.setPostOpGasOverhead(100_000);
         assertEq(paymaster.postOpGasOverhead(), 100_000);
 
-        paymaster.setPostOpGasOverhead(40_000);
-        assertEq(paymaster.postOpGasOverhead(), 40_000);
+        paymaster.setPostOpGasOverhead(10_000);
+        assertEq(paymaster.postOpGasOverhead(), 10_000);
         vm.stopPrank();
     }
 
@@ -2367,9 +2429,9 @@ contract SuperSponsorshipPaymasterTest is Helpers {
         PackedUserOperation memory op =
             _createUserOpWithSenderAndGas(strategy1, address(0xACC), 150_000);
 
-        // DEFAULT_MAX_GAS * maxFeePerGas = 4_000_000 * 500 gwei = 2 ether (exact boundary)
+        // DEFAULT_MAX_GAS * maxFeePerGas = 3_000_000 * 500 gwei = 1.5 ether (exact boundary)
         vm.prank(address(mockEntryPoint));
-        (, uint256 validationData) = paymaster.validatePaymasterUserOp(op, bytes32(0), 2 ether);
+        (, uint256 validationData) = paymaster.validatePaymasterUserOp(op, bytes32(0), 1.5 ether);
         assertEq(validationData, 0);
     }
 
@@ -2383,7 +2445,7 @@ contract SuperSponsorshipPaymasterTest is Helpers {
 
         vm.prank(address(mockEntryPoint));
         vm.expectRevert(ISuperSponsorshipPaymaster.EXCEEDS_SINGLE_OP_CAP.selector);
-        paymaster.validatePaymasterUserOp(op, bytes32(0), 2 ether + 1);
+        paymaster.validatePaymasterUserOp(op, bytes32(0), 1.5 ether + 1);
     }
 
     /// @dev When maxSingleOpCost is set, the DEFAULT_MAX_GAS check is bypassed
@@ -2888,7 +2950,7 @@ contract SuperSponsorshipPaymasterTest is Helpers {
     }
 
     function test_PF_VersionBumpedForTheNewBehaviour() public view {
-        assertEq(paymaster.VERSION(), 7);
+        assertEq(paymaster.VERSION(), 8);
     }
 
     /// @notice Funding grants nothing.
