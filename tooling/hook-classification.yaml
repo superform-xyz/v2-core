@@ -456,10 +456,10 @@ hooks:
     legSizing: [sized]
 
   # ============================================================
-  # BRIDGE (18 hooks)
+  # BRIDGE (19 hooks)
   # ============================================================
 
-  # bridge / instant (16)
+  # bridge / instant (17)
   AcrossSendFundsAndExecuteOnDstHook:
     actionTypes: [{intent: bridge, stage: instant}]
     legSizing: [sized]
@@ -521,6 +521,10 @@ hooks:
     legSizing: [sized]
 
   ApproveAndCCTPSendHook:
+    actionTypes: [{intent: bridge, stage: instant}]
+    legSizing: [sized]
+
+  ApproveAndCCIPSendTokenHook:
     actionTypes: [{intent: bridge, stage: instant}]
     legSizing: [sized]
 

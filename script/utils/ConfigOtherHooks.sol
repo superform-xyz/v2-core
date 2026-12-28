@@ -32,6 +32,8 @@ abstract contract ConfigOtherHooks is ConfigBase, ConstantsOtherHooks {
         mapping(uint64 chainId => address router) everlongRouters;
         mapping(uint64 chainId => address weth9) everlongWeth9s;
         mapping(uint64 chainId => uint256 maxInputAmount) binanceMaxInputAmounts;
+        // Chainlink CCIP Router per chain, the constructor immutable of ApproveAndCCIPSendTokenHook. Presence gates.
+        mapping(uint64 chainId => address router) ccipRouters;
         // Gyld tokenized bonds. TWO gates, deliberately, because the valuation half and the trading half
         // have different prerequisites: the registry, oracle and guard need nothing from Gyld and can ship
         // ahead of the venue, while the trade hooks pin a settlement address that does not exist yet.
@@ -116,6 +118,14 @@ abstract contract ConfigOtherHooks is ConfigBase, ConstantsOtherHooks {
         // are constructor immutables of the two hooks. Presence of both rows gates the family.
         otherHooksConfiguration.everlongRouters[KATANA_CHAIN_ID] = EVERLONG_ROUTER_KATANA;
         otherHooksConfiguration.everlongWeth9s[KATANA_CHAIN_ID] = EVERLONG_WETH9_KATANA;
+
+        // Chainlink CCIP Router 1.2.0 — chains where v2-core is deployed and the router is verified. Presence of
+        // the row gates ApproveAndCCIPSendTokenHook.
+        otherHooksConfiguration.ccipRouters[MAINNET_CHAIN_ID] = CCIP_ROUTER_MAINNET;
+        otherHooksConfiguration.ccipRouters[BASE_CHAIN_ID] = CCIP_ROUTER_BASE;
+        otherHooksConfiguration.ccipRouters[ARBITRUM_CHAIN_ID] = CCIP_ROUTER_ARBITRUM;
+        otherHooksConfiguration.ccipRouters[AVALANCHE_CHAIN_ID] = CCIP_ROUTER_AVALANCHE;
+        otherHooksConfiguration.ccipRouters[GNOSIS_CHAIN_ID] = CCIP_ROUTER_GNOSIS;
 
         // Odos V3 Router (same CREATE2 address on all EVM chains)
         otherHooksConfiguration.odosRouterV3s[MAINNET_CHAIN_ID] = ODOS_ROUTER_V3;

@@ -160,6 +160,10 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         address approveAndSwapEverlongHook;
     }
 
+    struct CCIPHookAddresses {
+        address approveAndCCIPSendTokenHook;
+    }
+
     struct NestHookAddresses {
         address approveAndDepositNestVaultHook;
         address updateRedeemNestVaultHook;
@@ -386,6 +390,16 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         _writeExportedContracts(chainId);
     }
 
+    /// @notice Chainlink CCIP token-transfer hook; gated on the chain's CCIP Router row
+    function runCCIP(uint256 env, uint64 chainId) public broadcast(env) {
+        _setConfiguration(env, "");
+        require(otherHooksConfiguration.ccipRouters[chainId] != address(0), "CCIP hooks not gated for chain");
+        console2.log("Deploying CCIP Hooks on chainId: ", chainId);
+
+        _deployCCIPHooks(chainId, env);
+        _writeExportedContracts(chainId);
+    }
+
     /// @notice Nest hooks (SUP-22110): the compliance-gated deposit and the pending-redeem resize/cancel.
     /// @dev Gated on an explicit chain allowlist (`_nestEnabled`), Arc only today. The hooks take no constructor
     ///      arguments, so there is no venue row to gate on; the allowlist stops a targeted run, which executes on
@@ -554,6 +568,12 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         if (_everlongConfigured(chainId)) {
             console2.log("Deploying Everlong Hooks on chainId: ", chainId);
             _deployEverlongHooks(chainId, env);
+        }
+
+        // CCIP hook — gated on the configured CCIP Router
+        if (otherHooksConfiguration.ccipRouters[chainId] != address(0)) {
+            console2.log("Deploying CCIP Hooks on chainId: ", chainId);
+            _deployCCIPHooks(chainId, env);
         }
 
         // Nest hooks — explicit chain allowlist (Arc only today); no constructor args
@@ -1337,6 +1357,22 @@ contract DeployV2OtherHooks is DeployV2Base, ConfigOtherHooks {
         require(hookAddresses.swapEverlongHook != address(0), "SwapEverlongHook not assigned");
         require(hookAddresses.approveAndSwapEverlongHook != address(0), "ApproveAndSwapEverlongHook not assigned");
         console2.log("All Everlong hooks deployed and validated successfully.");
+    }
+
+    /// @dev The hook pins the chain's CCIP Router (approval spender + ccipSend target) as its only immutable
+    function _deployCCIPHooks(uint64 chainId, uint256 env) internal returns (CCIPHookAddresses memory hookAddresses) {
+        address router = otherHooksConfiguration.ccipRouters[chainId];
+        // A codeless router would deploy a hook whose every send reverts with no named reason.
+        require(router.code.length > 0, "CCIP_ROUTER_NOT_DEPLOYED");
+
+        hookAddresses.approveAndCCIPSendTokenHook = __deployContract(
+            APPROVE_AND_CCIP_SEND_TOKEN_HOOK_KEY,
+            chainId,
+            __getSalt(APPROVE_AND_CCIP_SEND_TOKEN_HOOK_KEY),
+            abi.encodePacked(__getOtherHooksBytecode("ApproveAndCCIPSendTokenHook", env), abi.encode(router))
+        );
+        require(hookAddresses.approveAndCCIPSendTokenHook != address(0), "ApproveAndCCIPSendTokenHook not assigned");
+        console2.log("All CCIP hooks deployed and validated successfully.");
     }
 
     /// @dev Chains where Nest vaults the hooks target are live. Arc (5042): nOPAL NestVault + ComplianceProxy V2.
