@@ -1,6 +1,6 @@
 # Hook Names & Descriptions
 
-Total: **129 hooks**
+Total: **130 hooks**
 
 | Contract | Name | Description |
 |----------|------|-------------|
@@ -16,6 +16,7 @@ Total: **129 hooks**
 | ApproveERC20Hook | Approve ERC-20 | Approves an ERC-20 token spending allowance |
 | ApproveAndAcrossSendFundsAndExecuteOnDstHook | Approve and Across Bridge | Approves and bridges tokens via Across with destination execution |
 | ApproveAndAcrossSendFundsAndExecuteOnDstHookV2 | Approve and Across Bridge V2 | Approves and bridges tokens via Across V2 with destination execution |
+| ApproveAndCCIPSendTokenHook | Approve and CCIP Send Token | Approves and bridges an ERC-20 to a fixed receiver via Chainlink CCIP |
 | ApproveAndCCTPSendHook | Approve and CCTP Send | Approves and bridges USDC via Circle CCTP |
 | ApproveAndDeposit4626VaultHook | Approve and Deposit ERC-4626 Vault | Approves and deposits assets into an ERC-4626 vault |
 | ApproveAndDepositNestVaultHook | Approve and Deposit Nest Vault | Approves and deposits assets into a Nest vault through its compliance proxy |

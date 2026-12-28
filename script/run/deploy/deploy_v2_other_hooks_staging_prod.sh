@@ -6,7 +6,7 @@
 # Description:
 #   Deploys all other-hook families (Morpho, Aave V3/V4, HyperCore, Firelight, Algebra
 #   Integral, DETH, Sponsorship, rFLR, WrappedNative, Euler, Spectra, Odos V3,
-#   FeeSplitting, Gyld, Nest, ...) via DeployV2OtherHooks.s.sol across configured networks.
+#   FeeSplitting, Gyld, Nest, CCIP, ...) via DeployV2OtherHooks.s.sol across configured networks.
 #
 #   SINGLE-DISPATCH: one forge invocation per network, calling the generic run() entrypoint.
 #   Per-family chain gating lives in Solidity (_deployAllHooks) — the single source of truth.
@@ -422,6 +422,20 @@ fi
 
 echo ""
 
+echo -e "${BLUE}Checking CCIP hook bytecode availability...${NC}"
+
+# Gated in DeployV2OtherHooks on the chain's CCIP Router row (Ethereum, Base, Arbitrum, Avalanche, Gnosis).
+# Targeted:
+#   TARGET_FAMILY=CCIP ./script/run/deploy/deploy_v2_other_hooks_staging_prod.sh <env> deploy <account>
+if [ -f "$OTHER_BYTECODE_PATH/ApproveAndCCIPSendTokenHook.json" ]; then
+    echo -e "${GREEN}   ApproveAndCCIPSendTokenHook${NC}"
+else
+    echo -e "${YELLOW}   ApproveAndCCIPSendTokenHook - missing from $OTHER_BYTECODE_PATH. The deploy will REVERT on CCIP chains.${NC}"
+    echo -e "${YELLOW}   Run ./script/run/tooling/regenerate_bytecode.sh ApproveAndCCIPSendTokenHook and copy to locked-bytecode/.${NC}"
+fi
+
+echo ""
+
 echo -e "${BLUE}Checking DETH hook bytecode availability...${NC}"
 
 DETH_HOOKS=(
@@ -548,7 +562,7 @@ print_separator
 
 # ── Confirmation ───────────────────────────────────────────────────────────────
 
-echo -e "${WHITE}Deploy hooks (Morpho + Aave V4 + HyperCore + Firelight + Algebra Integral + DETH + Sponsorship + rFLR + rFLR V2 + WrappedNative + Loan Hooks V2 + Euler + Nest) to all networks in $ENVIRONMENT mode '$MODE'? (y/n): ${NC}"
+echo -e "${WHITE}Deploy hooks (Morpho + Aave V4 + HyperCore + Firelight + Algebra Integral + DETH + Sponsorship + rFLR + rFLR V2 + WrappedNative + Loan Hooks V2 + Euler + Nest + CCIP) to all networks in $ENVIRONMENT mode '$MODE'? (y/n): ${NC}"
 read -r proceed
 
 if [ "$proceed" != "y" ] && [ "$proceed" != "Y" ]; then

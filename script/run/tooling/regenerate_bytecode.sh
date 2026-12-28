@@ -203,6 +203,7 @@ HOOK_CONTRACTS=(
     "ApproveAndSwapEverlongHook"
     "ApproveAndDepositNestVaultHook"
     "UpdateRedeemNestVaultHook"
+    "ApproveAndCCIPSendTokenHook"
 )
 
 # Oracle contracts from accounting/oracles
