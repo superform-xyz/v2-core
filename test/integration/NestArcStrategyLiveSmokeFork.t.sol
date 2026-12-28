@@ -26,6 +26,12 @@ contract ArcPilotDeployHarness is DeployV2OtherHooks {
         _deployMorphoV2Hooks(ARC_CHAIN_ID, 0);
     }
 
+    /// @dev The Morpho V2 carry hooks only: the Nest hooks are deployed on Arc and used as they are
+    function deployMorphoHooks() external {
+        _setConfiguration(0, "");
+        _deployMorphoV2Hooks(ARC_CHAIN_ID, 0);
+    }
+
     function deployedAt(string memory key) external view returns (address) {
         return _getContract(ARC_CHAIN_ID, key);
     }
@@ -61,18 +67,25 @@ interface IArcGovernorRegistry {
 /// @notice Pilot smoke test: a SuperVault Strategy runs the Nest nOPAL cycle on an Arc fork at the chain head,
 ///         with a REAL attestation fetched from Nest's compliance API for the Strategy's address.
 /// @dev LIVE ON ARC (exercised as deployed, nothing stubbed):
+///      - the Nest hooks, ApproveAndDepositNestVaultHook and UpdateRedeemNestVaultHook: the contracts DEPLOYED at
+///        their prod addresses and REGISTERED on the prod SuperGovernor. Nothing is deployed or registered for
+///        them here;
 ///      - Nest's nOPAL vault, its compliance proxy and the Predicate registry. The registry validates a REAL
-///        attestation fetched from Nest's compliance API for the Strategy's address (no `validateAttestation`
-///        stub);
+///        attestation fetched from Nest's compliance API (`compliance-v2`, no `onBehalf`) for the Strategy's
+///        address (no `validateAttestation` stub);
 ///      - Morpho Blue and the cirBTC/USDC market (oracle, IRM, LLTV as listed);
 ///      - the SuperVaultAggregator and SuperGovernor: `createVault`, the root's propose / timelock / execute,
 ///        and `executeHooks` on the resulting Strategy;
 ///      - RequestRedeem7540VaultHook and Redeem7540VaultHook, already deployed and registered on Arc.
 /// @dev FORK SETUP (what this test does that has NOT happened on Arc yet, or cannot happen on a fork):
-///      - DEPLOYMENT REPLAY: the Nest and Morpho V2 hooks are deployed through `DeployV2OtherHooks` (prod salts,
-///        locked bytecode, CREATE2 factory), so they sit at their prod addresses, but nothing is deployed on Arc;
-///      - REGISTRATION REPLAY: those hooks and the manifest's ApproveERC20Hook (0x17Dd) are registered by pranking
-///        the address that holds `GOVERNOR_ROLE` on Arc. These five `registerHook` calls are still pending;
+///      - MORPHO DEPLOYMENT REPLAY: the Morpho V2 carry hooks are not on Arc yet. They are deployed through
+///        `DeployV2OtherHooks` (prod salts, locked bytecode, CREATE2 factory), so they sit at their prod
+///        addresses;
+///      - REGISTRATION REPLAY: the two Morpho hooks and the manifest's ApproveERC20Hook (0x17Dd, deployed but not
+///        registered) are registered by pranking the address that holds `GOVERNOR_ROLE` on Arc. These three
+///        `registerHook` calls are still pending. The Nest tests that do not need Morpho would also pass with
+///        the registered legacy ApproveERC20Hook (0x1851); the manifest one is used because OMS builds leaves
+///        for it;
 ///      - USDC STAND-IN: Arc USDC is a facade over the native balance whose transfer hits a precompile revm lacks,
 ///        so a plain ERC-20 is etched over it;
 ///      - SEEDED BALANCES: `deal` funds the Strategy's USDC and cirBTC, the nOPAL BoringVault's redemption
@@ -115,8 +128,9 @@ contract NestArcStrategyLiveSmokeFork is Test {
     address internal constant APPROVE_ERC20_HOOK = 0x17DdFE8988cF71BBd672e5daFc4f6D02Cf279fA4;
     address internal constant REQUEST_REDEEM_HOOK = 0x343Cd015339Be39d62d220313654600BbC24cd08;
     address internal constant REDEEM_HOOK = 0xAaBdD86B2cE655422F319C22765e26CfA6873943;
-    address internal constant NEST_DEPOSIT_HOOK_PREDICTED = 0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24;
-    address internal constant NEST_UPDATE_HOOK_PREDICTED = 0x76a508261872e611850Bc344388e01403045CA9D;
+    /// @dev Deployed and registered on Arc prod (script/output/prod/5042/Arc-latest.json)
+    address internal constant NEST_DEPOSIT_HOOK = 0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24;
+    address internal constant NEST_UPDATE_HOOK = 0x76a508261872e611850Bc344388e01403045CA9D;
 
     address internal constant SV_AGGREGATOR = 0x10AC0b33e1C4501CF3ec1cB1AE51ebfdbd2d4698;
     address internal constant SV_GOVERNOR = 0xB5396ef2bF8CA360cEB4166b77AFb2bed20e74d4;
@@ -286,9 +300,10 @@ contract NestArcStrategyLiveSmokeFork is Test {
         assertEq(IERC20(NOPAL).balanceOf(svStrategy), pending - target, "released shares back");
     }
 
-    /// @notice The whole carry through the Strategy, every hook at its prod address and registered by the replayed
-    ///         governance step: cirBTC collateral -> borrow USDC -> nOPAL (real attestation) in ONE call, then
-    ///         request -> Nest fill -> claim -> repay from claim + reserve -> collateral back.
+    /// @notice The whole carry through the Strategy, every hook at its prod address (the Nest hooks as deployed and
+    ///         registered on Arc, the Morpho hooks and ApproveERC20Hook 0x17Dd through the replayed steps):
+    ///         cirBTC collateral -> borrow USDC -> nOPAL (real attestation) in ONE call, then request -> Nest fill
+    ///         -> claim -> repay from claim + reserve -> collateral back.
     function test_LiveSmoke_Carry_CirBtcBorrowUsdcIntoNopal_AndUnwind() public {
         _bootPilot();
         _logPilotLeaves();
@@ -361,17 +376,19 @@ contract NestArcStrategyLiveSmokeFork is Test {
         assertEq(IERC20(CIRBTC).balanceOf(svStrategy), collateral, "cirBTC back to the strategy");
     }
 
-    /// @dev Live registry state, the pending governance step replayed, a SuperVault with the pilot root.
+    /// @dev Live registry state (the Nest hooks deployed and registered), the still-pending Morpho and
+    ///      ApproveERC20Hook steps replayed, a SuperVault with the pilot root.
     function _bootPilot() internal {
         IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
 
         // ── 1. live registry state, as it is today
         assertTrue(gov.isHookRegistered(APPROVE_ERC20_HOOK_OLD_REGISTERED), "old fleet ApproveERC20Hook registered");
-        assertFalse(gov.isHookRegistered(APPROVE_ERC20_HOOK), "manifest ApproveERC20Hook not registered yet");
         assertTrue(gov.isHookRegistered(REQUEST_REDEEM_HOOK), "RequestRedeem7540VaultHook registered");
         assertTrue(gov.isHookRegistered(REDEEM_HOOK), "Redeem7540VaultHook registered");
-        assertEq(NEST_DEPOSIT_HOOK_PREDICTED.code.length, 0, "Nest deposit hook not deployed on Arc yet");
-        assertEq(NEST_UPDATE_HOOK_PREDICTED.code.length, 0, "Nest update hook not deployed on Arc yet");
+        assertGt(NEST_DEPOSIT_HOOK.code.length, 0, "Nest deposit hook deployed on Arc");
+        assertGt(NEST_UPDATE_HOOK.code.length, 0, "Nest update hook deployed on Arc");
+        assertTrue(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "Nest deposit hook registered on prod");
+        assertTrue(gov.isHookRegistered(NEST_UPDATE_HOOK), "Nest update hook registered on prod");
 
         // ── 2. fork-only: USDC facade -> plain ERC-20; Nest pays redemptions out of the BoringVault
         assertEq(INestVault(NEST_VAULT).asset(), ARC_USDC, "fixture drift: vault asset");
@@ -381,26 +398,26 @@ contract NestArcStrategyLiveSmokeFork is Test {
         // fork-only: Morpho's USDC liquidity, carried over onto the stand-in
         deal(ARC_USDC, MORPHO, 10_000_000e6);
 
-        // ── 3a. blocker 1 + 4: deploy through the prod deploy path (Nest + Morpho V2, prod addresses)
+        // ── 3a. the Nest hooks are the deployed prod contracts, used as they are
+        depositHook = NEST_DEPOSIT_HOOK;
+        updateHook = NEST_UPDATE_HOOK;
+
+        // ── 3b. the Morpho V2 carry hooks, through the prod deploy path, unless Arc already has them
         ArcPilotDeployHarness deployer = new ArcPilotDeployHarness();
-        deployer.deployPilotHooks();
-        depositHook = deployer.deployedAt("ApproveAndDepositNestVaultHook");
-        updateHook = deployer.deployedAt("UpdateRedeemNestVaultHook");
+        deployer.deployMorphoHooks();
         morphoOpenHook = deployer.deployedAt("MorphoSupplyAndBorrowHookV2");
         morphoCloseHook = deployer.deployedAt("MorphoRepayAndWithdrawHookV2");
-        assertEq(depositHook, NEST_DEPOSIT_HOOK_PREDICTED, "Nest deposit hook at its prod address");
-        assertEq(updateHook, NEST_UPDATE_HOOK_PREDICTED, "Nest update hook at its prod address");
         assertGt(morphoOpenHook.code.length, 0, "MorphoSupplyAndBorrowHookV2 deployed");
         assertGt(morphoCloseHook.code.length, 0, "MorphoRepayAndWithdrawHookV2 deployed");
         console2.log("prod address MorphoSupplyAndBorrowHookV2 :", morphoOpenHook);
         console2.log("prod address MorphoRepayAndWithdrawHookV2:", morphoCloseHook);
 
-        // ── 3b. blocker 2 + 3: the governance registrations, sent by the live GOVERNOR_ROLE holder
+        // ── 3c. the governance registrations still pending, sent by the live GOVERNOR_ROLE holder
         assertTrue(gov.hasRole(keccak256("GOVERNOR_ROLE"), GOVERNOR_ROLE_HOLDER), "role holder drift");
-        address[5] memory toRegister = [depositHook, updateHook, APPROVE_ERC20_HOOK, morphoOpenHook, morphoCloseHook];
+        address[3] memory toRegister = [APPROVE_ERC20_HOOK, morphoOpenHook, morphoCloseHook];
         vm.startPrank(GOVERNOR_ROLE_HOLDER);
         for (uint256 i; i < toRegister.length; ++i) {
-            gov.registerHook(toRegister[i]);
+            if (!gov.isHookRegistered(toRegister[i])) gov.registerHook(toRegister[i]);
         }
         vm.stopPrank();
         for (uint256 i; i < toRegister.length; ++i) {
