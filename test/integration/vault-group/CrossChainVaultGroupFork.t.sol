@@ -143,6 +143,7 @@ interface IGroupPpsOracle {
 }
 
 interface IGroupVault {
+    function escrow() external view returns (address);
     function requestRedeem(uint256 shares, address controller, address owner) external returns (uint256);
     function cancelRedeemRequest(uint256 requestId, address controller) external;
     function claimCancelRedeemRequest(

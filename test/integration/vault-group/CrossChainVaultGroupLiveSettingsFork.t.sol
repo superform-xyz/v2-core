@@ -15,6 +15,7 @@ import {
     IGroupStrategy,
     IGroupVault
 } from "./CrossChainVaultGroupFork.t.sol";
+import { ICCIPRouterRamps } from "../ccip/CCIPPigeonRelay.sol";
 
 /// @title CrossChainVaultGroupLiveSettingsFork
 /// @notice The two-chain GHO group, with both vaults created with the settings of the SuperVaults that are live on
@@ -867,9 +868,280 @@ contract CrossChainVaultGroupLiveSettingsFork is CrossChainVaultGroupBase {
         vm.stopPrank();
     }
 
+    /// @notice A transfer that has landed but is still on the in-flight ledger is counted twice, so the round
+    ///         overstates the group PPS. Inside the deviation threshold both members store it, and a redemption
+    ///         fulfilled at that price is overpaid by the LPs who stay
+    function test_LiveSettings_Edge_DeliveredGhoStillCountedInFlight_OverpaysARedemption() public {
+        _seed();
+        Vm.Log[] memory toBase = _send(eth, base, 600 * UNIT);
+        _deliver(eth, base, toBase, 600 * UNIT);
+        assertEq(_state().idleBase, 5600 * UNIT, "the GHO is on Base");
+
+        // Simulated validator fault: the delivery is not reconciled, so the round counts the 600 GHO on Base and
+        // in flight. 4% is inside the 5% threshold and both members store it
+        _tick(live.minUpdateInterval);
+        GroupState memory g = _state();
+        uint256 highPps = (_nav(g) + 600 * UNIT) * UNIT / (g.supplyEth + g.supplyBase);
+        assertEq(highPps, 1.04e18, "PPS with the delivered GHO counted twice");
+        _postRoundOn(eth, highPps, clock);
+        _postRoundOn(base, highPps, clock);
+
+        // 2,500 of bob's Base shares are redeemed at 1.04
+        _requestRedeem(base, bob, 2500 * UNIT);
+        _fulfil(base, bob, 2600 * UNIT);
+        assertEq(_claim(base, bob, 2600 * UNIT), 2600 * UNIT, "bob paid 100 GHO more than his shares were worth");
+
+        // The next round counts the GHO once: 12,400 GHO over 12,500 shares
+        assertEq(_round(), 0.992e18, "group PPS once the ledger is right");
+        _select(eth);
+        assertEq(IERC4626(eth.vault).convertToAssets(10_000 * UNIT), 9920 * UNIT, "alice lost 80 GHO");
+        _select(base);
+        assertEq(IERC4626(base.vault).convertToAssets(2500 * UNIT), 2480 * UNIT, "bob's other shares lost 20 GHO");
+    }
+
+    /// @notice The same fault with a larger redemption. All of bob's Base shares leave at the overstated 1.04, and
+    ///         the true PPS is then more than the deviation threshold below the stored one. The round that would
+    ///         correct the price pauses both members instead, so the group stays shut at the wrong price until a
+    ///         manager unpauses each member and a further round is stored
+    function test_LiveSettings_Edge_DeliveredGhoStillCountedInFlight_FullRedemption_CorrectionPausesBothMembers()
+        public
+    {
+        _seed();
+        Vm.Log[] memory toBase = _send(eth, base, 600 * UNIT);
+        _deliver(eth, base, toBase, 600 * UNIT);
+
+        // Simulated validator fault, as above: the delivered 600 GHO are counted twice
+        _tick(live.minUpdateInterval);
+        uint256 inflatedAt = clock;
+        _postRoundOn(eth, 1.04e18, inflatedAt);
+        _postRoundOn(base, 1.04e18, inflatedAt);
+
+        // All 5,000 of bob's shares are redeemed at 1.04: 200 GHO more than they were worth
+        _requestRedeem(base, bob, 5000 * UNIT);
+        _fulfil(base, bob, 5200 * UNIT);
+        assertEq(_claim(base, bob, 5200 * UNIT), 5200 * UNIT, "bob paid 5,200 GHO for 5,000 shares");
+
+        // The right PPS is 9,800 GHO over alice's 10,000 shares: 5.77% under the stored 1.04
+        _tick(live.minUpdateInterval);
+        uint256 pps = _pps(_state());
+        assertEq(pps, 0.98e18, "group PPS once the ledger is right");
+        assertGt((1.04e18 - pps) * 1e18 / 1.04e18, live.deviationThreshold, "correction is beyond the threshold");
+        _relayRound(eth, pps, clock);
+        _relayRound(base, pps, clock);
+        _assertRound(eth, 1.04e18, inflatedAt, true);
+        _assertRound(base, 1.04e18, inflatedAt, true);
+
+        // Both members are shut, still showing 1.04
+        _expectDepositRevert(eth, carol, 100 * UNIT, IGroupStrategy.STRATEGY_PAUSED.selector);
+        _expectDepositRevert(base, carol, 100 * UNIT, IGroupStrategy.STRATEGY_PAUSED.selector);
+        _expectRequestRedeemRevert(eth, alice, 100 * UNIT, IGroupStrategy.STRATEGY_PAUSED.selector);
+
+        // Unpausing is not enough; the next round is stored with no deviation check and reopens the group
+        _unpause(eth);
+        _unpause(base);
+        _expectDepositRevert(eth, carol, 100 * UNIT, IGroupStrategy.STALE_PPS.selector);
+        lastRoundTs = clock;
+        assertEq(_round(), pps, "both members at the right PPS");
+        _select(eth);
+        assertEq(IERC4626(eth.vault).convertToAssets(10_000 * UNIT), 9800 * UNIT, "alice carries the whole 200 GHO");
+        assertEq(_deposit(eth, carol, 98 * UNIT), 100 * UNIT, "Ethereum open again");
+        assertEq(_deposit(base, dave, 98 * UNIT), 100 * UNIT, "Base open again");
+    }
+
+    /// @notice Three transfers in flight at once. One lands ahead of an earlier one, the earlier one stays
+    ///         unresolved over several rounds, and deliveries already seen are observed again. Each amount is on
+    ///         the ledger from its send to its first delivery and never after, so the group NAV and the PPS do not
+    ///         move at any point
+    function test_LiveSettings_Edge_DelayedOutOfOrderAndRepeatedDeliveries_NavConserved() public {
+        _seed();
+        Vm.Log[] memory first = _send(base, eth, 1000 * UNIT);
+        Vm.Log[] memory second = _send(base, eth, 2000 * UNIT);
+        Vm.Log[] memory back = _send(eth, base, 500 * UNIT);
+        _assertConserved(3500 * UNIT, 15_000 * UNIT);
+        assertEq(_round(), UNIT, "three transfers in flight");
+
+        // The second transfer lands before the first
+        _deliver(base, eth, second, 2000 * UNIT);
+        _assertConserved(1500 * UNIT, 15_000 * UNIT);
+        assertEq(_round(), UNIT, "delivered out of order");
+
+        // The first one stays unresolved for three more rounds; both members keep pricing at 1.00
+        for (uint256 i; i < 3; ++i) {
+            assertEq(_round(), UNIT, "unresolved transfer still counted once");
+        }
+        assertEq(_deposit(eth, carol, 300 * UNIT), 300 * UNIT, "Ethereum mints 1:1 meanwhile");
+        assertEq(_deposit(base, dave, 300 * UNIT), 300 * UNIT, "Base mints 1:1 meanwhile");
+
+        // The second transfer's delivery is observed again: nothing is credited and the ledger does not move
+        _redeliverCreditsNothing(base, eth, second);
+        _assertConserved(1500 * UNIT, 15_600 * UNIT);
+
+        // The return leg lands, then the first transfer
+        _deliver(eth, base, back, 500 * UNIT);
+        assertEq(_round(), UNIT, "return leg delivered");
+        _deliver(base, eth, first, 1000 * UNIT);
+        _redeliverCreditsNothing(base, eth, first);
+        _redeliverCreditsNothing(eth, base, back);
+
+        GroupState memory g = _state();
+        assertEq(g.inTransit, 0, "nothing in flight");
+        assertEq(g.idleEth, 10_000 * UNIT + 300 * UNIT + 3000 * UNIT - 500 * UNIT, "Ethereum balance");
+        assertEq(g.idleBase, 5000 * UNIT + 300 * UNIT - 3000 * UNIT + 500 * UNIT, "Base balance");
+        assertEq(_round(), UNIT, "all delivered: PPS still 1.00");
+    }
+
+    /// @notice What a fulfilment fixes. The shares are burned and the GHO leaves the strategy for the vault's escrow
+    ///         in the same call, so neither is in the group NAV afterwards. Rounds posted before the claim, up or
+    ///         down, reprice only the LPs who stayed; the claim pays the fulfilled amount and moves nothing
+    function test_LiveSettings_Edge_PpsMovesBetweenFulfilmentAndClaim_ClaimPaysTheFulfilledAmount() public {
+        _seed();
+        _requestRedeem(base, bob, 2000 * UNIT);
+        _requestRedeem(eth, alice, 1000 * UNIT);
+        _fulfil(base, bob, 2000 * UNIT);
+        _fulfil(eth, alice, 1000 * UNIT);
+
+        GroupState memory g = _state();
+        assertEq(g.supplyBase, 3000 * UNIT, "bob's shares burned at fulfilment");
+        assertEq(g.supplyEth, 9000 * UNIT, "alice's shares burned at fulfilment");
+        assertEq(_nav(g), 12_000 * UNIT, "the 3,000 GHO owed left the strategies");
+        assertEq(_escrowed(base), 2000 * UNIT, "bob's GHO waits in the Base escrow");
+        assertEq(_escrowed(eth), 1000 * UNIT, "alice's GHO waits in the Ethereum escrow");
+        assertEq(_pps(g), UNIT, "fulfilment at the PPS leaves the PPS unchanged");
+
+        // Labelled `deal`: +3% on what is left. The round does not touch what is already fulfilled
+        _addYield(360 * UNIT);
+        assertEq(_round(), 1.03e18, "the yield goes to the 12,000 shares left");
+        assertEq(IGroupStrategy(base.strategy).claimableWithdraw(bob), 2000 * UNIT, "bob still owed 2,000 GHO");
+        assertEq(_claim(base, bob, 2000 * UNIT), 2000 * UNIT, "bob paid the fulfilled amount, not 2,060");
+        _expectClaimRevert(base, bob);
+        assertEq(_pps(_state()), 1.03e18, "the claim does not move the group PPS");
+
+        // Labelled `deal`: a loss of 240 GHO. alice's fulfilled 1,000 GHO do not share it
+        _removeAssets(240 * UNIT);
+        assertEq(_round(), 1.01e18, "the loss falls on the 12,000 shares left");
+        assertEq(_claim(eth, alice, 1000 * UNIT), 1000 * UNIT, "alice paid the fulfilled amount, not 1,010");
+        _expectClaimRevert(eth, alice);
+
+        g = _state();
+        assertEq(_escrowed(eth) + _escrowed(base), 0, "escrows empty");
+        assertEq(_nav(g), 12_120 * UNIT, "group NAV untouched by the claims");
+        assertEq(g.supplyEth + g.supplyBase, 12_000 * UNIT, "no shares burned at claim");
+        assertEq(_round(), 1.01e18, "next round: same PPS");
+    }
+
+    /// @notice A deposit on a member that missed the round. Base still mints at the old PPS while the group is
+    ///         worth more, so the depositor gets too many shares. The next group round spreads that over every LP:
+    ///         what the depositor gains is what the LPs on both chains lose
+    function test_LiveSettings_Edge_DepositOnAMemberThatMissedARound_TakesValueFromBothChains() public {
+        _seed();
+        // Labelled `deal`: +3.2% (480 GHO on 15,000). The round reaches Ethereum only
+        _addYield(480 * UNIT);
+        _tick(live.minUpdateInterval);
+        _postRoundOn(eth, 1.032e18, clock);
+        _select(base);
+        assertFalse(IGroupAggregator(SV_AGGREGATOR).isPPSStale(base.strategy), "Base is not flagged stale");
+        assertEq(_storedPps(base), UNIT, "Base still on the previous round");
+
+        // dave pays 1,000 GHO on Base and gets 1,000 shares; at the group PPS he would get about 969
+        assertEq(_previewDeposit(eth, 1000 * UNIT), uint256(1000 * UNIT) * UNIT / 1.032e18, "Ethereum: about 969");
+        assertEq(_deposit(base, dave, 1000 * UNIT), 1000 * UNIT, "Base: 1,000 shares");
+
+        // A fresh group round: 16,480 GHO over 16,000 shares
+        assertEq(_round(), 1.03e18, "group PPS diluted from 1.032 to 1.03");
+        _select(base);
+        assertEq(IERC4626(base.vault).convertToAssets(1000 * UNIT), 1030 * UNIT, "dave gained 30 GHO");
+        assertEq(IERC4626(base.vault).convertToAssets(5000 * UNIT), 5150 * UNIT, "bob: 5,160 before, lost 10 GHO");
+        _select(eth);
+        assertEq(IERC4626(eth.vault).convertToAssets(10_000 * UNIT), 10_300 * UNIT, "alice: 10,320 before, lost 20 GHO");
+    }
+
+    /// @notice A fee cycle left half done, with LPs trading before the members meet again. The skimmed member sells
+    ///         shares below the group PPS, the other one above it, and a redemption there leaves at the pre-fee
+    ///         price. Skimming the second member later does not close the cycle: the two high-water marks differ, so
+    ///         the two prices differ again until the next round
+    function test_LiveSettings_Edge_PartialSkimCycle_DepositsAndRedemptionBeforeTheMembersMeetAgain() public {
+        _seed();
+        // Labelled `deal`: +3% (450 GHO on 15,000)
+        _addYield(450 * UNIT);
+        assertEq(_round(), 1.03e18, "both members at 1.03");
+        uint256 roundAt = lastRoundTs;
+
+        // 45 minutes later the fee is skimmed on Ethereum only. The group is now worth 15,420 GHO: 1.028 a share
+        _tick(45 minutes);
+        assertEq(_skim(eth), 30 * UNIT, "Ethereum fee");
+        uint256 skimAt = clock;
+        assertEq(_storedPps(eth), 1.027e18, "Ethereum after its skim");
+        assertEq(_storedPps(base), 1.03e18, "Base not skimmed");
+        assertEq(_pps(_state()), 1.028e18, "group PPS");
+
+        // Before they meet again: carol buys on Ethereum at 1.027, dave buys on Base at 1.03, and 1,000 of bob's
+        // Base shares are redeemed at 1.03
+        assertEq(_deposit(eth, carol, 1027 * UNIT), 1000 * UNIT, "carol: 1,000 shares for 1,027 GHO");
+        assertEq(_deposit(base, dave, 1030 * UNIT), 1000 * UNIT, "dave: 1,000 shares for 1,030 GHO");
+        _requestRedeem(base, bob, 1000 * UNIT);
+        _fulfil(base, bob, 1030 * UNIT);
+        assertEq(_claim(base, bob, 1030 * UNIT), 1030 * UNIT, "bob's 1,000 shares leave at the pre-fee price");
+
+        // The scheduled round: 16,447 GHO over 16,000 shares. Base takes it; Ethereum drops it because its clock
+        // restarted at the skim, and takes the next one
+        _tick(roundAt + live.minUpdateInterval - clock);
+        uint256 pps = _pps(_state());
+        assertEq(pps, 1.0279375e18, "group PPS");
+        _relayRound(eth, pps, clock);
+        _relayRound(base, pps, clock);
+        _assertRound(eth, 1.027e18, skimAt, false);
+        _assertRound(base, pps, clock, false);
+        lastRoundTs = clock;
+        assertEq(_round(), pps, "both members at the group PPS again");
+
+        // Same 1,000 shares, 3 GHO apart in cost; bob left with 2.0625 GHO more than the group PPS gives
+        _select(eth);
+        assertEq(IERC4626(eth.vault).convertToAssets(1000 * UNIT), 1027.9375e18, "carol up 0.9375 GHO");
+        _select(base);
+        assertEq(IERC4626(base.vault).convertToAssets(1000 * UNIT), 1027.9375e18, "dave down 2.0625 GHO");
+
+        // Closing the cycle on Base: its high-water mark is still 1.00, so dave's shares, bought at 1.03, pay fee
+        // on 0.0279375 a share. Ethereum's mark is 1.027: it owes fee on 0.0009375 a share it never earned
+        assertApproxEqAbs(_skim(base), 13.96875e18, 1, "Base fee: 10% of 0.0279375 on 5,000 shares");
+        assertApproxEqAbs(_skim(eth), 1.03125e18, 1, "Ethereum fee: 10% of 0.0009375 on 11,000 shares");
+        assertApproxEqAbs(_storedPps(base), 1.02514375e18, 1, "Base after its skim");
+        assertApproxEqAbs(_storedPps(eth), 1.02784375e18, 1, "Ethereum after its second skim");
+
+        // Only a round puts them back on one price
+        pps = _round();
+        assertEq(_storedPps(eth), pps, "Ethereum on the group PPS");
+        assertEq(_storedPps(base), pps, "Base on the group PPS");
+        assertApproxEqAbs(pps, uint256(16_432e18) * UNIT / (16_000 * UNIT), 1, "16,432 GHO over 16,000 shares");
+    }
+
     /*//////////////////////////////////////////////////////////////
                                 HELPERS
     //////////////////////////////////////////////////////////////*/
+    /// @dev The in-flight ledger and the group NAV, and the PPS they give
+    function _assertConserved(uint256 inFlight, uint256 nav) internal {
+        GroupState memory g = _state();
+        assertEq(g.inTransit, inFlight, "in-flight ledger");
+        assertEq(_nav(g), nav, "group NAV");
+        assertEq(_pps(g), UNIT, "group PPS");
+    }
+
+    /// @dev Relays logs whose message was already delivered: the receiver's balance and the ledger stay put
+    function _redeliverCreditsNothing(Member storage from, Member storage to, Vm.Log[] memory logs) internal {
+        _select(to);
+        uint256 before = IERC20(to.asset).balanceOf(to.strategy);
+        _select(from);
+        address onRamp = ICCIPRouterRamps(from.router).getOnRamp(to.selector);
+        _deliverCcip(logs, onRamp, to.fork, to.router, to.selector);
+        vm.warp(clock);
+        assertEq(IERC20(to.asset).balanceOf(to.strategy), before, string.concat(to.name, ": credited once only"));
+    }
+
+    /// @dev GHO fulfilled and not claimed yet, held by the member vault's escrow
+    function _escrowed(Member storage m) internal returns (uint256) {
+        _select(m);
+        return IERC20(m.asset).balanceOf(IGroupVault(m.vault).escrow());
+    }
+
     /// @dev Expects the fulfilment to revert on the bounds, naming the floor and the ceiling
     function _expectBounds(Member storage m, address who, uint256 assetsOut, uint256 floor, uint256 ceiling) internal {
         _select(m);
