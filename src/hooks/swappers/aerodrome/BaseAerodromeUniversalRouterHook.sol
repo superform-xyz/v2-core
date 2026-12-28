@@ -11,6 +11,7 @@ import { BytesLib } from "../../../vendor/BytesLib.sol";
 
 // Superform
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { ISuperHookSwap } from "../../../interfaces/ISuperHookSwap.sol";
 import {
     ISuperHookResult,
@@ -30,6 +31,7 @@ import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
 /// @dev Native ETH, mixed routes, Permit2 flows, exact output, and arbitrary router commands are unsupported
 abstract contract BaseAerodromeUniversalRouterHook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -183,12 +185,14 @@ abstract contract BaseAerodromeUniversalRouterHook is
 
     /// @inheritdoc BaseHook
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         _setOutAmount(IERC20(outputToken).balanceOf(account), account);
     }
 
     /// @inheritdoc BaseHook
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         address outputToken = data.toAddress(SwapCalldataLayout.OUTPUT_TOKEN_OFFSET);
         uint256 initialBalance = getOutAmount(account);
         uint256 finalBalance = IERC20(outputToken).balanceOf(account);
