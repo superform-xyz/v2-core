@@ -12,6 +12,7 @@ import { console2 } from "forge-std/console2.sol";
 // Superform
 import { ISuperHook } from "../../src/interfaces/ISuperHook.sol";
 import { HookSubTypes } from "../../src/libraries/HookSubTypes.sol";
+import { INestComplianceProxy } from "../../src/vendor/vaults/nest/INestComplianceProxy.sol";
 import { UpdateRedeemNestVaultHook } from "../../src/hooks/vaults/nest/UpdateRedeemNestVaultHook.sol";
 import {
     ArcUsdcStandIn,
@@ -27,6 +28,14 @@ import {
     IArcGovernorPpsOracle,
     ISuperVaultRequest
 } from "./SuperCircBtcArcCarryFork.t.sol";
+
+/// @dev Nest's compliance proxy: the owner's pause switch
+interface INestComplianceProxyPause {
+    function owner() external view returns (address);
+    function paused() external view returns (bool);
+    function pause() external;
+    function unpause() external;
+}
 
 /// @dev The getters every BaseHook exposes
 interface IBaseHookView {
@@ -127,6 +136,9 @@ abstract contract NestArcDeployedHooksSuperVaultForkBase is Test {
 
     /// @dev Already registered on Arc's SuperGovernor. The legacy ApproveERC20Hook, NOT the manifest's
     address internal constant APPROVE_ERC20_HOOK = 0x1851A98471ADE4a115B6FB7bd42934a200e58d9E;
+    /// @dev The staging deployment (script/output/staging/5042/Arc-latest.json)
+    address internal constant STAGING_NEST_DEPOSIT_HOOK = 0x143A9105E505e4403BB067a2672ac36d3944B6e1;
+    address internal constant STAGING_NEST_UPDATE_HOOK = 0x0BdF3386Ec7028EbB575eD5C74045986c548F2fF;
     /// @dev The ApproveERC20Hook that manifests/hooks.json and Arc-latest.json name. Not registered on Arc prod
     address internal constant MANIFEST_APPROVE_ERC20_HOOK = 0x17DdFE8988cF71BBd672e5daFc4f6D02Cf279fA4;
     address internal constant REQUEST_REDEEM_HOOK = 0x343Cd015339Be39d62d220313654600BbC24cd08;
@@ -799,13 +811,26 @@ abstract contract NestArcDeployedHooksSuperVaultForkBase is Test {
 
     /// @dev A Nest attestation for the Strategy, signed by the registered test attester, valid for one hour
     function _signedAttestation() internal returns (bytes memory) {
-        uint256 expiration = block.timestamp + 1 hours;
+        return _attestation(strategy, block.timestamp + 1 hours, attesterKey, attester);
+    }
+
+    /// @dev An attestation with every field chosen: the caller it is issued to, its expiry, the key that signs it
+    ///      and the attester it names. Each call uses a new uuid
+    function _attestation(
+        address issuedTo,
+        uint256 expiration,
+        uint256 signerKey,
+        address namedAttester
+    )
+        internal
+        returns (bytes memory)
+    {
         string memory uuid = string.concat("nest-deployed-", vm.toString(++attestationNonce));
         IPredicateRegistryLike registry = IPredicateRegistryLike(PREDICATE_REGISTRY);
         bytes32 digest = registry.hashStatementWithExpiry(
             IPredicateRegistryLike.Statement({
                 uuid: uuid,
-                msgSender: strategy,
+                msgSender: issuedTo,
                 target: PREDICATE_GATE,
                 msgValue: 0,
                 encodedSigAndArgs: hex"d0e30db0",
@@ -813,11 +838,73 @@ abstract contract NestArcDeployedHooksSuperVaultForkBase is Test {
                 expiration: expiration
             })
         );
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(attesterKey, digest);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, digest);
         return abi.encode(
             Attestation({
-                uuid: uuid, expiration: expiration, attester: attester, signature: abi.encodePacked(r, s, v)
+                uuid: uuid, expiration: expiration, attester: namedAttester, signature: abi.encodePacked(r, s, v)
             })
+        );
+    }
+
+    /// @dev The deposit hook's leg with `blob` is refused by the Strategy and nothing moves. Returns the reason
+    ///      Nest's proxy gives for the same call made directly by the Strategy
+    function _expectDepositRefused(bytes memory blob) internal returns (string memory reason) {
+        uint256 usdcBefore = IERC20(ARC_USDC).balanceOf(strategy);
+        uint256 nopalBefore = IERC20(NOPAL).balanceOf(strategy);
+        IArcSuperVaultStrategy.ExecuteArgs memory a =
+            _args1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, blob), LEAF_DEPOSIT, 1);
+        vm.prank(manager);
+        vm.expectRevert(IArcSuperVaultStrategy.OPERATION_FAILED.selector);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), usdcBefore, "refused: USDC untouched");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), nopalBefore, "refused: no nOPAL");
+        assertEq(IERC20(ARC_USDC).allowance(strategy, NEST_COMPLIANCE_PROXY), 0, "refused: no allowance left");
+
+        uint256 snap = vm.snapshotState();
+        vm.startPrank(strategy);
+        IERC20(ARC_USDC).approve(NEST_COMPLIANCE_PROXY, LP_DEPOSIT);
+        (bool ok, bytes memory ret) = NEST_COMPLIANCE_PROXY.call(
+            abi.encodeCall(INestComplianceProxy.deposit, (ARC_USDC, LP_DEPOSIT, strategy, NEST_VAULT, blob))
+        );
+        vm.stopPrank();
+        assertFalse(ok, "the proxy refuses the same call");
+        vm.revertToState(snap);
+        if (ret.length >= 68 && bytes4(ret) == 0x08c379a0) {
+            assembly {
+                ret := add(ret, 4)
+            }
+            reason = abi.decode(ret, (string));
+        } else {
+            reason = vm.toString(ret);
+        }
+        console2.log("  proxy refusal:", reason);
+    }
+
+    /// @dev The same deposit with a good attestation executes: what was refused was the attestation
+    function _depositControl() internal {
+        uint256 quote = INestQuote(NEST_VAULT).previewDeposit(LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, quote);
+        assertEq(IERC20(NOPAL).balanceOf(strategy), quote, "control: a valid attestation deposits");
+    }
+
+    /// @dev `name`'s address in manifests/hooks.json and in the aggregate latest.json of `env` (prod | staging)
+    function _assertPublished(string memory env, string memory name, address expected) internal view {
+        string memory root = vm.projectRoot();
+        string memory manifest = vm.readFile(string.concat(root, "/manifests/hooks.json"));
+        assertEq(
+            vm.parseJsonAddress(manifest, string.concat(".hooks.", name, ".addresses.", env, "['5042']")),
+            expected,
+            string.concat(name, ": manifests/hooks.json ", env)
+        );
+        string memory latest = vm.readFile(string.concat(root, "/script/output/", env, "/latest.json"));
+        assertEq(
+            vm.parseJsonAddress(latest, string.concat(".networks.Arc.contracts.", name)),
+            expected,
+            string.concat(name, ": ", env, "/latest.json")
+        );
+        string memory chain = vm.readFile(string.concat(root, "/script/output/", env, "/5042/Arc-latest.json"));
+        assertEq(
+            vm.parseJsonAddress(chain, string.concat(".", name)), expected, string.concat(name, ": Arc-latest.json")
         );
     }
 
@@ -982,9 +1069,8 @@ contract NestArcDeployedHooksSuperVaultFork is NestArcDeployedHooksSuperVaultFor
     ///         which hold the hook's subtype), the addresses are the ones in the deployment output, and both
     ///         hooks are registered.
     function test_Deployed_CodeMatchesLockedBytecode_Registered() public view {
-        string memory out = vm.readFile(string.concat(vm.projectRoot(), "/script/output/prod/5042/Arc-latest.json"));
-        assertEq(vm.parseJsonAddress(out, ".ApproveAndDepositNestVaultHook"), NEST_DEPOSIT_HOOK, "output: deposit");
-        assertEq(vm.parseJsonAddress(out, ".UpdateRedeemNestVaultHook"), NEST_UPDATE_HOOK, "output: update");
+        _assertPublished("prod", "ApproveAndDepositNestVaultHook", NEST_DEPOSIT_HOOK);
+        _assertPublished("prod", "UpdateRedeemNestVaultHook", NEST_UPDATE_HOOK);
 
         _assertLockedCode(NEST_DEPOSIT_HOOK, "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540);
         _assertLockedCode(NEST_UPDATE_HOOK, "UpdateRedeemNestVaultHook", HookSubTypes.CANCEL_REDEEM_REQUEST);
@@ -1000,21 +1086,200 @@ contract NestArcDeployedHooksSuperVaultFork is NestArcDeployedHooksSuperVaultFor
         assertTrue(gov.isHookRegistered(REDEEM_HOOK), "Redeem7540VaultHook registered");
     }
 
-    /// @notice The staging deployment: the addresses in the staging output hold the dev locked build.
-    function test_Staging_CodeMatchesLockedBytecodeDev() public view {
-        string memory out = vm.readFile(string.concat(vm.projectRoot(), "/script/output/staging/5042/Arc-latest.json"));
+    /// @notice The staging deployment (block 36,813,424): the same two addresses in manifests/hooks.json, the
+    ///         staging latest.json and the staging Arc-latest.json, holding the dev locked build.
+    function test_Staging_CodeMatchesLockedBytecodeDev_AddressesMatchTheManifest() public view {
+        _assertPublished("staging", "ApproveAndDepositNestVaultHook", STAGING_NEST_DEPOSIT_HOOK);
+        _assertPublished("staging", "UpdateRedeemNestVaultHook", STAGING_NEST_UPDATE_HOOK);
         _assertLockedCode(
-            vm.parseJsonAddress(out, ".ApproveAndDepositNestVaultHook"),
-            "locked-bytecode-dev",
-            "ApproveAndDepositNestVaultHook",
-            HookSubTypes.ERC7540
+            STAGING_NEST_DEPOSIT_HOOK, "locked-bytecode-dev", "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540
         );
         _assertLockedCode(
-            vm.parseJsonAddress(out, ".UpdateRedeemNestVaultHook"),
+            STAGING_NEST_UPDATE_HOOK,
             "locked-bytecode-dev",
             "UpdateRedeemNestVaultHook",
             HookSubTypes.CANCEL_REDEEM_REQUEST
         );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    COMPLIANCE: WHAT THE DEPLOYED HOOK REFUSES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice An attestation signed by a key the registry does not know, or naming the registered attester while
+    ///         signed by another key, is refused. The same deposit with a good attestation executes.
+    function test_Compliance_InvalidAttestation_Refused() public {
+        _lpDeposit(lp, LP_DEPOSIT);
+        (address stranger, uint256 strangerKey) = makeAddrAndKey("notAnAttester");
+
+        string memory reason =
+            _expectDepositRefused(_attestation(strategy, block.timestamp + 1 hours, strangerKey, stranger));
+        assertEq(
+            reason, "Predicate.validateAttestation: Attester is not a registered attester", "unregistered attester"
+        );
+
+        reason = _expectDepositRefused(_attestation(strategy, block.timestamp + 1 hours, strangerKey, attester));
+        assertEq(reason, "Predicate.validateAttestation: Invalid signature", "forged signature");
+
+        _depositControl();
+    }
+
+    /// @notice An attestation past its expiry is refused, whether it was issued expired or expired while waiting.
+    function test_Compliance_ExpiredAttestation_Refused() public {
+        _lpDeposit(lp, LP_DEPOSIT);
+
+        string memory reason = _expectDepositRefused(_attestation(strategy, block.timestamp - 1, attesterKey, attester));
+        assertEq(reason, "Predicate.validateAttestation: attestation expired", "issued expired");
+
+        bytes memory blob = _signedAttestation(); // valid for one hour
+        vm.warp(block.timestamp + 1 hours + 1);
+        reason = _expectDepositRefused(blob);
+        assertEq(reason, "Predicate.validateAttestation: attestation expired", "expired while waiting");
+
+        _depositControl();
+    }
+
+    /// @notice An attestation is single use: the deposit that consumed it cannot be repeated with it.
+    function test_Compliance_ReplayedAttestation_Refused() public {
+        _lpDeposit(lp, 2 * LP_DEPOSIT);
+        bytes memory blob = _signedAttestation();
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, blob), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        assertGt(nopal, 0, "first use deposits");
+
+        string memory reason = _expectDepositRefused(blob);
+        assertEq(reason, "Predicate.validateAttestation: statement UUID already used", "replay");
+
+        // control: a fresh attestation deposits the second half
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        assertGt(IERC20(NOPAL).balanceOf(strategy), nopal, "control: a fresh attestation deposits");
+    }
+
+    /// @notice An attestation issued to another caller is refused for the Strategy.
+    function test_Compliance_AttestationForAnotherCaller_Refused() public {
+        _lpDeposit(lp, LP_DEPOSIT);
+        string memory reason = _expectDepositRefused(
+            _attestation(makeAddr("someOtherCaller"), block.timestamp + 1 hours, attesterKey, attester)
+        );
+        assertEq(reason, "Predicate.validateAttestation: Invalid signature", "caller binding");
+        _depositControl();
+    }
+
+    /// @notice Nest pauses its compliance proxy: deposits are refused even with a valid attestation, the exit
+    ///         (request, fill, claim) is unaffected, and the refused attestation is still usable after the unpause.
+    function test_Compliance_ProxyPaused_DepositsRefused_ExitUnaffected() public {
+        _lpDeposit(lp, 2 * LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+
+        INestComplianceProxyPause proxy = INestComplianceProxyPause(NEST_COMPLIANCE_PROXY);
+        assertFalse(proxy.paused(), "fixture drift: proxy paused");
+        vm.prank(proxy.owner());
+        proxy.pause();
+        assertTrue(proxy.paused(), "paused by Nest");
+
+        bytes memory blob = _signedAttestation();
+        string memory reason = _expectDepositRefused(blob);
+        assertEq(reason, vm.toString(abi.encodeWithSignature("EnforcedPause()")), "refused by the pause");
+
+        // the exit does not go through the proxy
+        _approveAndRequest(nopal);
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, nopal);
+        uint256 quote = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        _exec1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, quote);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), LP_DEPOSIT + quote, "exit paid while the proxy is paused");
+
+        vm.prank(proxy.owner());
+        proxy.unpause();
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, blob), LEAF_DEPOSIT, 1);
+        assertGt(IERC20(NOPAL).balanceOf(strategy), 0, "the refused attestation deposits after the unpause");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                  DELAYED FILL: THE RATE MOVES BEFORE THE CLAIM
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Nest locks the payout when it fills. If the rate rises between the fill and the claim, the claim
+    ///         still pays the locked amount: the 7540 oracle and `maxWithdraw` report it, `convertToAssets` at the
+    ///         new rate overstates it, and a claim floor taken from `convertToAssets` is refused.
+    function test_DelayedFill_RateRisesBeforeClaim_ClaimPaysTheLockedAmount() public {
+        _addNestYieldSource();
+        (uint256 nopal, uint256 locked) = _depositRequestAndFillAll();
+
+        vm.warp(block.timestamp + 1 days);
+        _markNopal(10_200); // +2% after the fill
+        uint256 repriced = INestVault(NEST_VAULT).convertToAssets(nopal);
+        console2.log("locked at fill / convertToAssets after +2%:", locked, repriced);
+        assertGt(repriced, locked, "the current rate overstates a filled request");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), locked, "maxWithdraw is still the locked payout");
+        _checkpoint("filled, then +2%", 0, 0, nopal);
+        assertEq(_oracleTvl(), locked, "the 7540 oracle values the locked payout");
+
+        // a floor from convertToAssets at the new rate rejects a valid claim
+        IArcSuperVaultStrategy.ExecuteArgs memory a = _args1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, repriced);
+        vm.prank(manager);
+        vm.expectRevert(IArcSuperVaultStrategy.MINIMUM_OUTPUT_AMOUNT_ASSETS_NOT_MET.selector);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+
+        // the floor from maxWithdraw passes and pays exactly that
+        _exec1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, locked);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), locked, "claim paid the locked amount");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), 0, "Nest position closed");
+    }
+
+    /// @notice The rate falling after the fill does not reduce the claim either: the locked amount is paid.
+    function test_DelayedFill_RateFallsBeforeClaim_ClaimPaysTheLockedAmount() public {
+        _addNestYieldSource();
+        (uint256 nopal, uint256 locked) = _depositRequestAndFillAll();
+
+        vm.warp(block.timestamp + 1 days);
+        _markNopal(9800); // -2% after the fill
+        assertLt(INestVault(NEST_VAULT).convertToAssets(nopal), locked, "the current rate understates it");
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), locked, "maxWithdraw is still the locked payout");
+        _checkpoint("filled, then -2%", 0, 0, nopal);
+
+        _exec1(REDEEM_HOOK, _redeemData(nopal), LEAF_REDEEM, locked);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), locked, "claim paid the locked amount");
+    }
+
+    /// @notice A partial fill, then the rate moves: the filled part keeps its locked payout while the part still
+    ///         pending reprices, and the oracle reports each at its own value.
+    function test_DelayedFill_PartialFillThenRateMoves_OnlyPendingReprices() public {
+        _addNestYieldSource();
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        _approveAndRequest(nopal);
+        uint256 fill = nopal * 60 / 100;
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, fill);
+        uint256 locked = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        uint256 pendingBefore = INestVault(NEST_VAULT).convertToAssets(nopal - fill);
+
+        _markNopal(10_200);
+        assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), locked, "the filled part is locked");
+        uint256 pendingAfter = INestVault(NEST_VAULT).convertToAssets(nopal - fill);
+        assertGt(pendingAfter, pendingBefore, "the pending part reprices");
+        _checkpoint("60% filled, then +2%", 0, nopal - fill, fill);
+        assertApproxEqAbs(_oracleTvl(), locked + pendingAfter, 1, "oracle: locked fill + repriced pending");
+
+        // the fill is claimed at its locked payout while the rest stays pending
+        _exec1(REDEEM_HOOK, _redeemData(fill), LEAF_REDEEM, locked);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), locked, "claim paid the locked amount");
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), nopal - fill, "the rest still pending");
+    }
+
+    /// @dev LP deposit -> nOPAL -> request all -> Nest fills all. Returns the shares and the payout locked by the fill
+    function _depositRequestAndFillAll() internal returns (uint256 nopal, uint256 locked) {
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        nopal = IERC20(NOPAL).balanceOf(strategy);
+        _approveAndRequest(nopal);
+        vm.prank(NEST_FULFILLER);
+        INestVault(NEST_VAULT).fulfillRedeem(strategy, nopal);
+        locked = INestVault(NEST_VAULT).maxWithdraw(strategy);
+        assertApproxEqAbs(locked, INestVault(NEST_VAULT).convertToAssets(nopal), 1, "locked at the fill's rate");
     }
 
     /// @notice THE MANIFEST'S ApproveERC20Hook IS NOT THE REGISTERED ONE. The deployment output names 0x17Dd,
