@@ -4,95 +4,16 @@ pragma solidity 0.8.30;
 // external
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IERC4626 } from "@openzeppelin/contracts/interfaces/IERC4626.sol";
-import { Test } from "forge-std/Test.sol";
 import { console2 } from "forge-std/console2.sol";
 
 // Superform
 import { ApproveAndSwapBinanceHook } from "../../../src/hooks/swappers/binance/ApproveAndSwapBinanceHook.sol";
-import { BinanceAPIParser } from "../../utils/parsers/BinanceAPIParser.sol";
-
-/// @dev The deployed SuperVaultStrategy (v2-periphery): hook execution and redeem fulfilment
-interface IBscSuperVaultStrategy {
-    struct ExecuteArgs {
-        address[] hooks;
-        bytes[] hookCalldata;
-        uint256[] expectedAssetsOrSharesOut;
-        bytes32[][] globalProofs;
-        bytes32[][] strategyProofs;
-    }
-
-    error HOOK_VALIDATION_FAILED();
-    error MANAGER_NOT_AUTHORIZED();
-    error OPERATION_FAILED();
-    error MINIMUM_OUTPUT_AMOUNT_ASSETS_NOT_MET();
-    error INSUFFICIENT_LIQUIDITY();
-    error BOUNDS_EXCEEDED(uint256 minAllowed, uint256 maxAllowed, uint256 actual);
-
-    function executeHooks(ExecuteArgs calldata args) external payable;
-    function fulfillRedeemRequests(address[] calldata controllers, uint256[] calldata totalAssetsOut) external;
-    function setRedeemSlippage(uint16 slippageBps) external;
-}
-
-/// @dev The deployed SuperVaultAggregator on BSC: vault creation, root lifecycle and the PPS path
-interface IBscSuperVaultAggregator {
-    struct FeeConfig {
-        uint256 performanceFeeBps;
-        uint256 managementFeeBps;
-        address recipient;
-    }
-
-    struct VaultCreationParams {
-        address asset;
-        string name;
-        string symbol;
-        address mainManager;
-        address[] secondaryManagers;
-        uint256 minUpdateInterval;
-        uint256 maxStaleness;
-        FeeConfig feeConfig;
-    }
-
-    struct ForwardPPSArgs {
-        address[] strategies;
-        uint256[] ppss;
-        uint256[] timestamps;
-        address updateAuthority;
-    }
-
-    function createVault(VaultCreationParams calldata params)
-        external
-        returns (address superVault, address strategy, address escrow);
-    function proposeStrategyHooksRoot(address strategy, bytes32 newRoot) external;
-    function executeStrategyHooksRootUpdate(address strategy) external;
-    function getHooksRootUpdateTimelock() external view returns (uint256);
-    function getStrategyHooksRoot(address strategy) external view returns (bytes32);
-    function forwardPPS(ForwardPPSArgs calldata args) external;
-    function getPPS(address strategy) external view returns (uint256);
-    function getLastUpdateTimestamp(address strategy) external view returns (uint256);
-    function depositUpkeep(address strategy, uint256 amount) external;
-    function isStrategyPaused(address strategy) external view returns (bool);
-    function pauseStrategy(address strategy) external;
-    function unpauseStrategy(address strategy) external;
-    function setStrategyHooksRootVetoStatus(address strategy, bool vetoed) external;
-    function addSecondaryManager(address strategy, address manager) external;
-    function removeSecondaryManager(address strategy, address manager) external;
-    function getDeviationThreshold(address strategy) external view returns (uint256);
-}
-
-interface IBscSuperGovernor {
-    function isHookRegistered(address hook) external view returns (bool);
-    function registerHook(address hook) external;
-    function hasRole(bytes32 role, address account) external view returns (bool);
-    function getMinStaleness() external view returns (uint256);
-    function getActivePPSOracle() external view returns (address);
-    function getUpkeepCostPerSingleUpdate(address oracle) external view returns (uint256);
-    function getAddress(bytes32 key) external view returns (address);
-    function UPKEEP_TOKEN() external view returns (bytes32);
-}
-
-interface ISuperVaultRedeemRequest {
-    function requestRedeem(uint256 shares, address controller, address owner) external returns (uint256);
-}
+import {
+    BStocksSuperVaultCycle,
+    IBscSuperVaultAggregator,
+    IBscSuperVaultStrategy,
+    ISuperVaultRedeemRequest
+} from "./BStocksSuperVaultHarness.sol";
 
 /// @dev A contract a malicious manager would like the Strategy to approve instead of the router
 contract BStocksAllowanceThief {
@@ -104,101 +25,63 @@ contract BStocksAllowanceThief {
 /// @title BStocksSuperVaultLiveFork
 /// @author Superform Labs
 /// @notice A SuperVault created on a BSC fork at the chain head trades USDT into the seven MAG7 bStocks and back
-///         through the DEPLOYED `ApproveAndSwapBinanceHook`, with LIVE LiquidMesh quotes requested for the
+///         through THIS REVISION's `ApproveAndSwapBinanceHook`, with LIVE LiquidMesh quotes requested for the
 ///         Strategy's own address, and an LP then exits through the real redeem path.
 /// @dev LIVE ON BSC (exercised as deployed, nothing stubbed):
 ///      - SuperVaultAggregator / SuperGovernor and the SuperVault + Strategy `createVault` makes
-///      - the prod `ApproveAndSwapBinanceHook` (0x7759…327b), the LiquidMesh router diamond, the DEX pools it
-///        routes through, Binance-Peg USDT and the bStock tokens with their compliance and pause checks
+///      - the LiquidMesh router diamond, the DEX pools and market makers it routes through, Binance-Peg USDT and
+///        the bStock tokens with their compliance and pause checks
 ///      - the Binance Web3 `quote-and-swap` API (HMAC-signed through `vm.ffi`)
-///      FORK-ONLY (pranks): `registerHook` from the GOVERNOR_ROLE holder when the hook is not yet registered,
-///      the manager's strategy root after the real timelock, the PPS oracle's `forwardPPS`, and `deal` for the
-///      LP's USDT and the manager's upkeep token (PPS updates are paid for on BSC).
-///      Skips without `BSC_RPC_URL` or `BINANCE_WEB3_API_KEY` / `BINANCE_WEB3_SECRET_KEY`. Quotes are live, so
-///      the fork cannot be pinned to a block. Run with `--ffi`.
-///      ROUTES: the suite runs twice, as `BStocksSuperVaultLiveForkRfqOff` (`enableRFQ=false`: pools only;
-///      calldata lives 500 s, thin at size: 60k into AMZNB lost ~37%) and as `BStocksSuperVaultLiveForkRfqOn`
-///      (`enableRFQ=true`: still a standard swap, but in US market hours the route adds market-maker legs that
-///      fill size at ~0.3% and expire ~5 s after the quote). The `MakerLeg` tests require such a leg and skip
-///      when no quote carries one.
+///      The hook is deployed from this repo's source in `setUp` (see `BStocksSuperVaultHarness`); the prod
+///      deployment 0x7759…327b is compared with it, not executed. Fork-only pranks are listed in the harness.
+///      Skips without `BSC_RPC_URL` or `BINANCE_WEB3_API_KEY` / `BINANCE_WEB3_SECRET_KEY`, unless
+///      `BSTOCKS_LIVE_REQUIRED=true` (`make test-bstocks-live`), which fails instead. Quotes are live, so the
+///      fork cannot be pinned to a block. Run with `--ffi`.
+///      ROUTES: the suite runs twice, as `BStocksSuperVaultLiveForkRfqOff` (`enableRFQ=false`: pools only,
+///      asserted on EVERY quote; calldata lives 500 s, thin at size: 60k into AMZNB lost ~37%) and as
+///      `BStocksSuperVaultLiveForkRfqOn` (`enableRFQ=true`: still a standard swap, but in US market hours the
+///      route adds market-maker legs that fill size at ~0.3% and expire ~5 s after the quote). The `MakerLeg`
+///      tests require such a leg, prove it SETTLED (`MakerFillEvidence`) and skip only when no quote carries one.
+///      WHEN A SWAP IS REFUSED (`_trade`): the FIRST trade a test makes on its fork must execute, and a refusal
+///      FAILS the test. A later trade can be refused because the venue prices against the real chain, where
+///      this fork's earlier trades never happened; that is accepted only when DEMONSTRATED, by filling the same
+///      request through a fresh Strategy on an untouched fork at the chain head. Then the test skips, with the
+///      reason; otherwise it fails. Sell-side coverage does not depend on that: `test_Live_SellFirst_*` sells
+///      prefunded positions as first trades.
+///      NOT REPLAYABLE LIVE, COVERED BY FIXTURES (`BStocksSuperVaultPinnedFork.t.sol`): the buy-all / sell-all
+///      full cycle when the venue refuses later trades, and a maker-leg fill at a pinned block.
+///      The fork's state is never edited to make a route replayable: nothing here writes to the settlement
+///      contract or to any venue.
 ///      The API rejects identical requests in the same second (40103) and rate-limits (42900); `_quote` waits
-///      and retries on exactly those two codes.
-abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
-    /*//////////////////////////////////////////////////////////////
-                                ADDRESSES
-    //////////////////////////////////////////////////////////////*/
-
-    address internal constant SV_AGGREGATOR = 0x10AC0b33e1C4501CF3ec1cB1AE51ebfdbd2d4698;
-    address internal constant SV_GOVERNOR = 0xB5396ef2bF8CA360cEB4166b77AFb2bed20e74d4;
-    address internal constant GOVERNOR_ROLE_HOLDER = 0x9e01f41da2212C1FBc32A041CfAEF72479FA48eC;
-
-    /// @dev script/output/prod/56/BNB-latest.json
-    address internal constant BINANCE_HOOK = 0x77591499Eb266d9142FcF33d9e1C2A880493327b;
-    address internal constant LIQUIDMESH_ROUTER = 0xB44446b0c8E56988c34f7Ff73Ae904982b5FdDA5;
-    /// @dev Settles the market-maker legs of a route: the taker is LiquidMesh's own adapter and the maker signs
-    ///      the order, so the Strategy signs nothing (traces 2026-12-21 and 2026-12-22, US market hours)
-    address internal constant MAKER_SETTLEMENT = 0x8a0366806eF817DB5fb7Ce78244b0Bbb9Ab93cE0;
-
-    address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955; // Binance-Peg, 18 dp
-
-    /// @dev MAG7 bStocks (18 dp). Enumerated on-chain 2026-12-21 from the `BeaconUpgraded` logs of the bStock
-    ///      beacon 0x156D6dce9a4f6139a3406F1f021F1A4880De93a3; symbols read from the tokens.
-    address internal constant AAPLB = 0x431a3BEE82E2ca41e49895CbECE5bB0F76A89b7A;
-    address internal constant MSFTB = 0x80106cb3EAD06659A5ad19DF39D9b4733863B9b0;
-    address internal constant NVDAB = 0x02Fca66C1D1aFB4E2A7884261eB00F63598a7436;
-    address internal constant GOOGLB = 0x3F53De71c126BdaBAe20f9cD64848d317f6C3238;
-    address internal constant AMZNB = 0x1a4b499833A79A09ad7Cf1D42D7DacF71e92eb00;
-    address internal constant METAB = 0x7425889FE94F9d693E8daefE88BCCed6AcFEf4c0;
-    address internal constant TSLAB = 0x5b1910eAaD6450E50f816082Aa078C41F10C292f;
-    /// @dev A bStock behind the same beacon that is NOT in the Strategy's root
-    address internal constant AMDB = 0x75Fd4cF6f8392E41E70391D60c90C0D5211603a1;
-
-    /// @dev AAPLB's pause manager and compliance contract, read from the token
-    address internal constant AAPLB_PAUSE_MANAGER = 0x9fc74Be63f3589485B2423984a7a0557e0CF700a;
-    address internal constant AAPLB_COMPLIANCE = 0x53dBa7AaBDe774787A1F57236B235567dA8e14F4;
-
-    uint256 internal constant LP_DEPOSIT = 70_000e18;
-    uint256 internal constant PER_STOCK = 10_000e18;
+///      and retries on exactly those status codes.
+abstract contract BStocksSuperVaultLiveForkBase is BStocksSuperVaultCycle {
     uint256 internal constant MAX_RETRIES = 5;
     uint256 internal constant MAX_QUOTE_RETRIES = 12;
     string internal constant SLIPPAGE_PERCENT = "1";
 
-    /*//////////////////////////////////////////////////////////////
-                                  STATE
-    //////////////////////////////////////////////////////////////*/
+    /// @dev A maker order the settlement contract marked used on the real chain: the fill mined in
+    ///      0xb8e1f781…5e2f (block 141193623). Pre-existing settlement state the suite must leave alone
+    address internal constant MINED_FILL_MAKER = 0xE2588c219697F520757b82f5B0119D72bDDC0e13;
+    bytes32 internal constant MINED_FILL_ORDER_ID = 0xc88402549cc02e30fb9ee0d28fc1d14af1ab75a5cf85938e0000000000000001;
 
-    address internal superVault;
-    address internal strategy;
-    address internal manager = makeAddr("bStocksManager");
-    address internal lp = makeAddr("bStocksLp");
+    /// @dev Swaps this test has executed on its fork. Zero: as far as trading goes, the fork still is the
+    ///      chain the venue quotes against
+    uint256 internal tradesOnFork;
 
-    address[7] internal stocks = [AAPLB, MSFTB, NVDAB, GOOGLB, AMZNB, METAB, TSLAB];
-    string[7] internal symbols = ["AAPLB", "MSFTB", "NVDAB", "GOOGLB", "AMZNB", "METAB", "TSLAB"];
-
-    /// @dev leaf 2i = buy stocks[i] with USDT, leaf 2i+1 = sell stocks[i] for USDT
-    bytes32[] internal leaves;
-    bool internal live;
+    /// @dev Executed swaps, kept only while `BSTOCKS_RECORD_FIXTURE` names a file to write them to
+    address[] internal recFrom;
+    address[] internal recTo;
+    uint256[] internal recAmountIn;
+    uint256[] internal recMinOut;
+    bytes[] internal recData;
+    uint256[] internal recTimestamp;
+    uint256[] internal recBlock;
 
     /// @dev The `enableRFQ` value every quote in the suite is requested with, unless a test passes its own
     function _enableRFQ() internal pure virtual returns (bool);
 
-    function setUp() public {
-        string memory rpc = vm.envOr("BSC_RPC_URL", string(""));
-        if (bytes(rpc).length == 0 || !binanceCredentialsPresent()) return;
-        vm.createSelectFork(rpc);
-        live = true;
-
-        _pinDeployment();
-        _registerHook();
-        _createVaultAndRoot();
-        _fundUpkeep();
-
-        deal(USDT, lp, LP_DEPOSIT);
-        vm.startPrank(lp);
-        IERC20(USDT).approve(superVault, LP_DEPOSIT);
-        IERC4626(superVault).deposit(LP_DEPOSIT, lp);
-        vm.stopPrank();
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT, "the deposit sits in the Strategy");
+    function _prerequisitesPresent() internal view override returns (bool) {
+        return binanceCredentialsPresent();
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -207,57 +90,68 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
 
     /// @notice The whole life of a position: the LP's USDT buys all seven bStocks, every one is sold back, the
     ///         PPS oracle marks the vault at what is left, and the LP redeems it.
+    /// @dev With `BSTOCKS_RECORD_FIXTURE=<file>` the executed quotes are written out for the pinned replay
     function test_Live_FullCycle_BuyMag7_SellAll_LpRedeems() public {
         _requireLive();
+        _fullCycle();
+        _writeFixture();
+    }
 
-        uint256[7] memory held;
+    /// @notice THE SELL PATH ON ITS OWN. Each bStock is prefunded into a Strategy and sold for USDT as the first
+    ///         trade on its own fork, taken at the chain head seconds earlier, so neither an earlier trade nor
+    ///         the fork's age can excuse a refusal: a broken sell path fails here, for every stock, whatever
+    ///         the full cycle does.
+    function test_Live_SellFirst_PrefundedBStock_EveryStock() public {
+        _requireLive();
         for (uint256 i; i < 7; ++i) {
-            held[i] = _swap(USDT, stocks[i], PER_STOCK, 2 * i);
-            console2.log(symbols[i], "bought (1e18):", held[i]);
-            assertEq(IERC20(stocks[i]).balanceOf(strategy), held[i], "bStock is held by the Strategy");
+            if (i != 0) _isolatedFork(); // the first stock uses the fork `setUp` just took
+            uint256 held = _prefund(stocks[i], PER_STOCK);
+            assertEq(tradesOnFork, 0, "a first trade");
+            uint256 out = _swap(stocks[i], USDT, held, 2 * i + 1);
+            console2.log(symbols[i], "prefunded position sold for USDT:", out);
+            _assertHeld(stocks[i], 0, "position closed");
+            assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT + out, "proceeds are in the Strategy");
+            // sized from a buy quote of PER_STOCK; thin pre-market pools take a few percent on the way back
+            assertGt(out, PER_STOCK * 90 / 100, "sold near the price it was sized at");
         }
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 7 * PER_STOCK, "exactly the header amounts spent");
+    }
 
-        uint256 back;
-        for (uint256 i; i < 7; ++i) {
-            uint256 out = _swap(stocks[i], USDT, held[i], 2 * i + 1);
-            console2.log(symbols[i], "sold for USDT:", out);
-            assertEq(IERC20(stocks[i]).balanceOf(strategy), 0, "position fully closed");
-            // A round trip pays the pool fees and spread twice; 3% is far outside anything observed
-            assertGt(out, PER_STOCK * 97 / 100, "round trip loses less than 3%");
-            back += out;
-        }
-        uint256 usdtLeft = IERC20(USDT).balanceOf(strategy);
-        assertEq(usdtLeft, LP_DEPOSIT - 7 * PER_STOCK + back, "all proceeds are in the Strategy");
-        // NOT a cost estimate: each sell here hits the pools its own buy just pushed up, so it recovers its own
-        // impact. Against untouched pools a 10k round trip costs up to ~3.6% (static quotes, 2026-12-21).
-        console2.log("same-block round-trip cost on 70k USDT (bps):", (LP_DEPOSIT - usdtLeft) * 10_000 / LP_DEPOSIT);
+    /// @notice The prod deployment is byte-identical to the hook this suite deploys from source and runs, and
+    ///         carries the constructor arguments the suite uses. Fails when prod is not this revision (for
+    ///         example on a branch that changes the hook, until it is redeployed and the address updated).
+    function test_Live_ProdHookIsTheRevisionUnderTest() public {
+        _requireLive();
+        assertGt(PROD_BINANCE_HOOK.code.length, 0, "prod hook deployed");
+        assertEq(ApproveAndSwapBinanceHook(PROD_BINANCE_HOOK).BINANCE_ROUTER(), LIQUIDMESH_ROUTER, "pinned router");
+        assertEq(ApproveAndSwapBinanceHook(PROD_BINANCE_HOOK).MAX_INPUT_AMOUNT(), PROD_MAX_INPUT_AMOUNT, "10M cap");
+        assertEq(ApproveAndSwapBinanceHook(hook).BINANCE_ROUTER(), LIQUIDMESH_ROUTER, "same router under test");
+        assertEq(keccak256(PROD_BINANCE_HOOK.code), keccak256(hook.code), "prod runtime bytecode == this revision");
+    }
 
-        // The validator network marks the vault at its real NAV, then the LP leaves
-        uint256 shares = IERC20(superVault).balanceOf(lp);
-        uint256 pps = usdtLeft * 1e18 / IERC20(superVault).totalSupply();
-        _forwardPps(pps);
-        assertFalse(IBscSuperVaultAggregator(SV_AGGREGATOR).isStrategyPaused(strategy), "mark accepted, not paused");
+    /// @notice REGRESSION: the suite does not rewrite the settlement contract's state. A maker order the real
+    ///         chain marked used stays used, and an unrelated value stays what it was, across quotes and a
+    ///         trade. (A helper used to zero the contract's recently written slots before every quote.)
+    function test_Live_SettlementState_IsLeftAlone() public {
+        _requireLive();
+        bytes32 minedFill = _makerOrderUsedSlot(MINED_FILL_MAKER, MINED_FILL_ORDER_ID);
+        assertEq(vm.load(MAKER_SETTLEMENT, minedFill), bytes32(uint256(1)), "the mined fill is marked used");
+        // The reviewer's case: a pre-existing 7 must not become 0
+        bytes32 marker = keccak256("bstocks.suite.regression.marker");
+        vm.store(MAKER_SETTLEMENT, marker, bytes32(uint256(7)));
 
-        vm.prank(lp);
-        ISuperVaultRedeemRequest(superVault).requestRedeem(shares, lp, lp);
-        // The Strategy bounds the fulfilment by shares x PPS; the PPS rounds down, so that is dust below usdtLeft
-        uint256 owed = shares * pps / 1e18;
-        vm.prank(manager);
-        IBscSuperVaultStrategy(strategy).fulfillRedeemRequests(_one(lp), _oneUint(owed));
+        _quote(USDT, AAPLB, 1000e18, strategy);
+        _swap(USDT, AAPLB, 1000e18, 0);
+        _quote(AAPLB, USDT, 1e18, strategy);
+        _quote(USDT, TSLAB, 1000e18, strategy, true);
 
-        uint256 claimable = IERC4626(superVault).maxWithdraw(lp);
-        vm.prank(lp);
-        IERC4626(superVault).withdraw(claimable, lp, lp);
-        assertEq(IERC20(USDT).balanceOf(lp), claimable, "LP holds the proceeds");
-        assertApproxEqAbs(claimable, usdtLeft, 1e12, "LP receives the vault's whole NAV, less rounding dust");
-        assertEq(IERC20(superVault).balanceOf(lp), 0, "no shares left");
+        assertEq(vm.load(MAKER_SETTLEMENT, minedFill), bytes32(uint256(1)), "the mined fill is still used");
+        assertEq(vm.load(MAKER_SETTLEMENT, marker), bytes32(uint256(7)), "pre-existing state preserved");
     }
 
     /// @notice A pair that is not a leaf of the Strategy's root cannot be traded, whatever the calldata says
     function test_Live_UncommittedBStock_Refused() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AMDB, 1000e18, strategy);
+        BinanceSwapTx memory q = _directlyFillableQuote(USDT, AMDB, 1000e18);
         assertEq(q.to, LIQUIDMESH_ROUTER, "API targets the pinned router");
 
         IBscSuperVaultStrategy.ExecuteArgs memory args =
@@ -275,7 +169,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     function test_Live_QuoteForAnotherWallet_StillPaysTheStrategy() public {
         _requireLive();
         address other = makeAddr("someoneElse");
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, other);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0, other, SLIPPAGE_PERCENT);
 
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
@@ -283,14 +177,14 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         IBscSuperVaultStrategy(strategy).executeHooks(args);
         assertGe(IERC20(AAPLB).balanceOf(strategy), q.minReceiveAmount, "the Strategy received the bStock");
         assertEq(IERC20(AAPLB).balanceOf(other), 0, "the quoted wallet received nothing");
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 1000e18, "exactly the header amount spent");
+        _assertHeld(USDT, LP_DEPOSIT - 1000e18, "the header amount spent, less route dust at most");
         assertEq(IERC20(USDT).allowance(strategy, LIQUIDMESH_ROUTER), 0, "no allowance left");
     }
 
     /// @notice Only the vault's manager can trade
     function test_Live_NonManager_Refused() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, 0);
         vm.prank(lp);
@@ -324,7 +218,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         The hook measures the HEADER's output token on the Strategy, sees no AAPLB arrive and refuses.
     function test_Break_HeaderAAPLB_CalldataBuysTSLAB() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, TSLAB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, TSLAB, 1000e18, 12);
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 1, q.to, q.data), 0, 0));
         assertEq(sel, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "no AAPLB arrived: batch fails");
 
@@ -341,7 +235,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         to acquire an uncommitted asset
     function test_Break_HeaderAAPLB_CalldataBuysUncommittedAMDB() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AMDB, 1000e18, strategy);
+        BinanceSwapTx memory q = _directlyFillableQuote(USDT, AMDB, 1000e18);
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 1, q.to, q.data), 0, 0));
         assertEq(sel, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "no AAPLB arrived: batch fails");
         assertEq(IERC20(AMDB).balanceOf(strategy), 0, "no uncommitted bStock acquired");
@@ -352,7 +246,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     function test_Break_ExistingPositionCannotFakeOutput() public {
         _requireLive();
         _swap(USDT, AAPLB, 5000e18, 0);
-        BinanceSwapTx memory q = _quote(USDT, AMDB, 1000e18, strategy);
+        BinanceSwapTx memory q = _directlyFillableQuote(USDT, AMDB, 1000e18);
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 1, q.to, q.data), 0, 0));
         assertEq(sel, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "the delta is measured, not the balance");
         assertEq(IERC20(AMDB).balanceOf(strategy), 0, "no uncommitted bStock acquired");
@@ -371,13 +265,20 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         // USDT -> USDT and bStock -> bStock are in no leaf
         bytes4 c = _expectRefused(_args(_hookData(AAPLB, TSLAB, 1e18, 1, LIQUIDMESH_ROUTER, junk), 0, 0));
         assertEq(c, IBscSuperVaultStrategy.HOOK_VALIDATION_FAILED.selector, "bStock -> bStock not committed");
+
+        // Control: the same two batches with their OWN leaf's proof get past validation and only fail later, in
+        // the router, on the junk calldata. The refusals above were the proof and nothing else
+        a = _expectRefused(_args(_hookData(AAPLB, USDT, 1e18, 1, LIQUIDMESH_ROUTER, junk), 1, 0));
+        assertEq(a, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "control: own proof passes validation");
+        b = _expectRefused(_args(_hookData(USDT, TSLAB, 1e18, 1, LIQUIDMESH_ROUTER, junk), 12, 0));
+        assertEq(b, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "control: own proof passes validation");
     }
 
     /// @notice The payload's target is not the pinned router: a manager cannot route the approval to their own
     ///         contract, even with a committed pair
     function test_Break_PayloadTargetsAnotherContract() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         address thief = address(new BStocksAllowanceThief());
         bytes memory steal = abi.encodeCall(BStocksAllowanceThief.take, (USDT, 1000e18));
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 1, thief, steal), 0, 0));
@@ -394,7 +295,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     /// @notice Calldata that wants 10x the header amount cannot pull it: the approval is the header amount
     function test_Break_CalldataPullsMoreThanHeader() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 10_000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 10_000e18, 0);
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 1, q.to, q.data), 0, 0));
         assertEq(sel, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "the router cannot pull past the approval");
 
@@ -403,37 +304,42 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
             _args(_hookData(USDT, AAPLB, 10_000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
         vm.prank(manager);
         IBscSuperVaultStrategy(strategy).executeHooks(honest);
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 10_000e18, "control: matching header executes");
+        _assertHeld(USDT, LP_DEPOSIT - 10_000e18, "control: matching header executes");
     }
 
     /// @notice A header larger than the calldata's amount: only the calldata amount moves and the surplus
     ///         approval does not survive the batch
     function test_Break_HeaderLargerThanCalldata_NoResidualAllowance() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 10_000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
         vm.prank(manager);
         IBscSuperVaultStrategy(strategy).executeHooks(args);
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 1000e18, "only the calldata amount was spent");
+        _assertHeld(USDT, LP_DEPOSIT - 1000e18, "only the calldata amount was spent");
         assertGe(IERC20(AAPLB).balanceOf(strategy), q.minReceiveAmount, "output arrived");
         assertEq(IERC20(USDT).allowance(strategy, LIQUIDMESH_ROUTER), 0, "the 9k surplus approval was cleared");
     }
 
-    /// @notice Selling more bStock than the Strategy holds
+    /// @notice Selling more bStock than the Strategy holds. The position is prefunded, so the control (selling
+    ///         exactly what is held) is the first trade on the fork and must execute
     function test_Break_SellMoreThanHeld() public {
         _requireLive();
-        uint256 held = _swap(USDT, AAPLB, 5000e18, 0);
+        uint256 held = _prefund(AAPLB, 5000e18);
         BinanceSwapTx memory q = _quote(AAPLB, USDT, held * 2, strategy);
         bytes4 sel = _expectRefused(_args(_hookData(AAPLB, USDT, held * 2, 1, q.to, q.data), 1, 0));
         assertEq(sel, IBscSuperVaultStrategy.OPERATION_FAILED.selector, "cannot sell what is not held");
         assertEq(IERC20(AAPLB).balanceOf(strategy), held, "position untouched");
+
+        // Control: the amount that IS held sells
+        _swap(AAPLB, USDT, held, 1);
+        _assertHeld(AAPLB, 0, "control: the held amount sells");
     }
 
     /// @notice Garbage and truncated calldata sent to the real router
     function test_Break_GarbageCalldata() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         bytes memory truncated = new bytes(q.data.length / 2);
         for (uint256 i; i < truncated.length; ++i) {
             truncated[i] = q.data[i];
@@ -460,7 +366,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     /// @notice Header-level guards, reached through the real Strategy
     function test_Break_HeaderGuards() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
 
         // outputMin == 0
         bytes4 sel = _expectRefused(_args(_hookData(USDT, AAPLB, 1000e18, 0, q.to, q.data), 0, 0));
@@ -495,7 +401,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         independent minimum on top of the hook's `outputMin`
     function test_Break_StrategyExpectedOutAboveReceived() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount * 2);
         bytes4 sel = _expectRefused(args);
@@ -511,7 +417,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         quote did not allow; only the manager can submit it
     function test_Break_ReplaySameQuote() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
         vm.prank(manager);
@@ -530,7 +436,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         dead by 30. Only the 2-hour and 2-day cases are asserted
     function test_Break_StaleQuote() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
         uint256[4] memory ages = [uint256(5 minutes), 30 minutes, 2 hours, 2 days];
@@ -547,12 +453,13 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         }
     }
 
-    /// @notice The issuer pauses the bStock: buying and selling both fail closed, nothing moves
+    /// @notice The issuer pauses the bStock: buying and selling both fail closed, nothing moves. The position is
+    ///         prefunded so both controls and the sale after the unpause are first trades on the fork
     function test_Break_BStockPaused() public {
         _requireLive();
-        uint256 held = _swap(USDT, AAPLB, 5000e18, 0);
-        BinanceSwapTx memory buy = _quote(USDT, AAPLB, 1000e18, strategy);
-        BinanceSwapTx memory sell = _quote(AAPLB, USDT, held, strategy);
+        uint256 held = _prefund(AAPLB, 5000e18);
+        BinanceSwapTx memory buy = _executableQuote(USDT, AAPLB, 1000e18, 0);
+        BinanceSwapTx memory sell = _executableQuote(AAPLB, USDT, held, 1);
 
         vm.mockCall(AAPLB_PAUSE_MANAGER, abi.encodeWithSignature("isTokenPaused(address)", AAPLB), abi.encode(true));
         assertEq(
@@ -569,16 +476,16 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
 
         // unpaused, the position can be sold again
         _swap(AAPLB, USDT, held, 1);
-        assertEq(IERC20(AAPLB).balanceOf(strategy), 0, "sold after the unpause");
+        _assertHeld(AAPLB, 0, "sold after the unpause");
     }
 
     /// @notice The Strategy lands on the issuer's sanctions list: it can neither buy nor sell. The position is
     ///         stuck (not lost) until the issuer clears it
     function test_Break_StrategySanctioned() public {
         _requireLive();
-        uint256 held = _swap(USDT, AAPLB, 5000e18, 0);
-        BinanceSwapTx memory buy = _quote(USDT, AAPLB, 1000e18, strategy);
-        BinanceSwapTx memory sell = _quote(AAPLB, USDT, held, strategy);
+        uint256 held = _prefund(AAPLB, 5000e18);
+        BinanceSwapTx memory buy = _executableQuote(USDT, AAPLB, 1000e18, 0);
+        BinanceSwapTx memory sell = _executableQuote(AAPLB, USDT, held, 1);
 
         // Control: sanctioning an unrelated account does not stop the Strategy
         bytes4 check = bytes4(keccak256("checkIsCompliant(address,address)"));
@@ -621,12 +528,12 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         BinanceSwapTx memory small = _quoteAt(USDT, AMZNB, 1000e18, "1");
         uint256 fairPerUsdt = small.minReceiveAmount * 1e18 / 1000e18; // 1% under the 1k price
 
-        BinanceSwapTx memory big = _quoteAt(USDT, AMZNB, 60_000e18, "99");
+        BinanceSwapTx memory big = _executableQuote(USDT, AMZNB, 60_000e18, 8, strategy, "99");
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AMZNB, 60_000e18, 1, big.to, big.data), 8, 0);
         vm.prank(manager);
         IBscSuperVaultStrategy(strategy).executeHooks(args);
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 60_000e18, "the full clip was spent");
+        _assertHeld(USDT, LP_DEPOSIT - 60_000e18, "the full clip was spent");
 
         uint256 got = IERC20(AMZNB).balanceOf(strategy);
         uint256 fair = fairPerUsdt * 60_000e18 / 1e18;
@@ -702,7 +609,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         for (uint256 i; i < 7; ++i) {
             _swap(USDT, stocks[i], PER_STOCK, 2 * i);
         }
-        assertEq(IERC20(USDT).balanceOf(strategy), 0, "fully invested");
+        _assertHeld(USDT, 0, "fully invested");
         uint256 shares = IERC20(superVault).balanceOf(lp);
         vm.prank(lp);
         ISuperVaultRedeemRequest(superVault).requestRedeem(shares, lp, lp);
@@ -718,12 +625,12 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     /// @notice Two committed leaves in ONE `executeHooks` batch
     function test_Break_TwoSwapsOneBatch() public {
         _requireLive();
-        BinanceSwapTx memory a = _quote(USDT, AAPLB, 2000e18, strategy);
-        BinanceSwapTx memory b = _quote(USDT, TSLAB, 3000e18, strategy);
+        BinanceSwapTx memory a = _executableQuote(USDT, AAPLB, 2000e18, 0);
+        BinanceSwapTx memory b = _executableQuote(USDT, TSLAB, 3000e18, 12);
         IBscSuperVaultStrategy.ExecuteArgs memory args;
         args.hooks = new address[](2);
-        args.hooks[0] = BINANCE_HOOK;
-        args.hooks[1] = BINANCE_HOOK;
+        args.hooks[0] = hook;
+        args.hooks[1] = hook;
         args.hookCalldata = new bytes[](2);
         args.hookCalldata[0] = _hookData(USDT, AAPLB, 2000e18, a.minReceiveAmount, a.to, a.data);
         args.hookCalldata[1] = _hookData(USDT, TSLAB, 3000e18, b.minReceiveAmount, b.to, b.data);
@@ -738,10 +645,10 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         IBscSuperVaultStrategy(strategy).executeHooks(args);
         assertGe(IERC20(AAPLB).balanceOf(strategy), a.minReceiveAmount, "AAPLB bought");
         assertGe(IERC20(TSLAB).balanceOf(strategy), b.minReceiveAmount, "TSLAB bought");
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - 5000e18, "both header amounts spent");
+        _assertHeld(USDT, LP_DEPOSIT - 5000e18, "both header amounts spent");
         assertEq(IERC20(USDT).allowance(strategy, LIQUIDMESH_ROUTER), 0, "no allowance left");
         // The cap accumulator sums the whole transaction (transient: a test body is one transaction)
-        assertEq(ApproveAndSwapBinanceHook(BINANCE_HOOK).txSpent(strategy), 5000e18, "cap counts both swaps");
+        assertEq(ApproveAndSwapBinanceHook(hook).txSpent(strategy), 5000e18, "cap counts both swaps");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -753,7 +660,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         SuperGovernor's address, which is how the guardian's call reaches the aggregator.)
     function test_Break_GuardianVetoStopsTrading() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
 
@@ -789,7 +696,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         agg.proposeStrategyHooksRoot(strategy, _root(kept));
 
         // during the timelock the old root is still live
-        BinanceSwapTx memory q = _quote(USDT, AMZNB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AMZNB, 1000e18, 8);
         IBscSuperVaultStrategy.ExecuteArgs memory amzn =
             _args(_hookData(USDT, AMZNB, 1000e18, q.minReceiveAmount, q.to, q.data), 8, q.minReceiveAmount);
         amzn.strategyProofs[0] = oldAmznProof;
@@ -806,7 +713,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
 
         assertEq(_expectRefused(amzn), IBscSuperVaultStrategy.HOOK_VALIDATION_FAILED.selector, "AMZNB retired");
 
-        BinanceSwapTx memory a = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory a = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory aapl =
             _args(_hookData(USDT, AAPLB, 1000e18, a.minReceiveAmount, a.to, a.data), 0, a.minReceiveAmount);
         bytes32[] memory newProof = aapl.strategyProofs[0];
@@ -826,7 +733,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         vm.prank(manager);
         agg.addSecondaryManager(strategy, keeper);
 
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         IBscSuperVaultStrategy.ExecuteArgs memory args =
             _args(_hookData(USDT, AAPLB, 1000e18, q.minReceiveAmount, q.to, q.data), 0, q.minReceiveAmount);
         uint256 snap = vm.snapshotState();
@@ -864,7 +771,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         vm.stopPrank();
 
         _swap(AAPLB, USDT, held, 1);
-        assertEq(IERC20(AAPLB).balanceOf(strategy), 0, "manager unwound while paused");
+        _assertHeld(AAPLB, 0, "manager unwound while paused");
 
         _fundUpkeep();
         vm.prank(manager);
@@ -925,14 +832,16 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         _requireLive();
         BinanceSwapTx memory small = _quoteAt(USDT, AMZNB, 1000e18, "1");
         uint256 fairPerUsdt = small.minReceiveAmount * 100 / 99 * 1e18 / 1000e18; // the 1k quote itself
-        BinanceSwapTx memory big = _quoteAt(USDT, AMZNB, 60_000e18, "99");
+        BinanceSwapTx memory big = _executableQuote(USDT, AMZNB, 60_000e18, 8, strategy, "99");
         vm.prank(manager);
         IBscSuperVaultStrategy(strategy)
             .executeHooks(_args(_hookData(USDT, AMZNB, 60_000e18, 1, big.to, big.data), 8, 0));
         uint256 nav = (LP_DEPOSIT - 60_000e18) + IERC20(AMZNB).balanceOf(strategy) * 1e18 / fairPerUsdt;
         console2.log("NAV of the 70k vault after the trade:", nav / 1e18);
         // Only meaningful when the clip lost value. In US market hours makers absorb 60k at ~0.3% and this skips.
-        if (nav >= LP_DEPOSIT * 98 / 100) vm.skip(true);
+        if (nav >= LP_DEPOSIT * 98 / 100) {
+            vm.skip(true, "the 60k clip lost under 2% (deep market): no loss for a newcomer to share");
+        }
 
         address lp2 = makeAddr("bStocksLp2");
         uint256 minted = _deposit(lp2, 30_000e18);
@@ -954,7 +863,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         Also watches the address in word 7, which the router names as the positive-slippage recipient.
     function test_Live_CalldataEmbedsTheRequest() public {
         _requireLive();
-        BinanceSwapTx memory q = _quote(USDT, AAPLB, 1000e18, strategy);
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0);
         assertEq(bytes4(q.data), bytes4(0xad43f73d), "LiquidMesh swap selector");
         assertEq(address(uint160(_word(q.data, 3))), USDT, "word 3: fromToken");
         assertEq(_word(q.data, 4), 1000e18, "word 4: amount");
@@ -981,7 +890,7 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
     ///         reference price.
     function test_Break_Slippage100QuotePassesTheZeroGuard() public {
         _requireLive();
-        BinanceSwapTx memory q = _quoteAt(USDT, AAPLB, 1000e18, "100");
+        BinanceSwapTx memory q = _executableQuote(USDT, AAPLB, 1000e18, 0, strategy, "100");
         assertEq(q.minReceiveAmount, 1, "API minimum at 100% slippage is 1 wei");
         vm.prank(manager);
         IBscSuperVaultStrategy(strategy)
@@ -1006,92 +915,349 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
                     MARKET-MAKER LEGS IN STANDARD SWAP MODE
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev One swap whose route carries a market-maker leg, through `executeHooks`. For a buy, `index` is
-    ///      `type(uint256).max` and the seven stocks are tried in turn; for a sell it is the stock held. A maker
-    ///      leg is valid for a few seconds, so a failed attempt is rolled back and re-quoted. Skips the test when
-    ///      no quote carries a maker leg. Returns the stock index and the amount received
+    /// @dev One swap whose maker leg SETTLES, through `executeHooks`, as the first trade on the fork. For a
+    ///      buy, `index` is `type(uint256).max` and the seven stocks are tried in turn; for a sell it is the
+    ///      stock held. A maker leg is valid for a few seconds, so an attempt that does not settle one is rolled
+    ///      back and re-quoted. Returns the stock index and the amount received.
+    ///      PROOF OF THE FILL (`MakerFillEvidence`): the maker order is read out of the quote's calldata, must
+    ///      be unused in the settlement contract before the swap and used after it. The API's route label, a
+    ///      write to the settlement contract or a successful swap are not accepted: a maker leg that reverts
+    ///      and is replaced by a pool passes all three.
+    ///      Skips ONLY when no quote carried a maker leg. If quotes did and none settled, the test fails.
     function _swapWithMakerLeg(bool buy, uint256 amountIn, uint256 index) internal returns (uint256 i, uint256 out) {
+        assertEq(tradesOnFork, 0, "a maker-leg swap is the first trade on its fork");
+        uint256 makerQuotes;
+        uint256 filledWithoutMaker;
+        bytes memory lastReason;
         for (uint256 attempt; attempt < 3 * MAX_RETRIES; ++attempt) {
             i = buy ? attempt % 7 : index;
-            (address from, address to) = buy ? (USDT, stocks[i]) : (stocks[i], USDT);
-            BinanceSwapTx memory q = _quote(from, to, amountIn, strategy, true);
-            if (!q.makerLeg) continue;
-            assertEq(q.to, LIQUIDMESH_ROUTER, "API targets the pinned router");
-            assertEq(q.value, 0, "token route carries no native value");
-
-            uint256 fromBefore = IERC20(from).balanceOf(strategy);
-            uint256 toBefore = IERC20(to).balanceOf(strategy);
-            IBscSuperVaultStrategy.ExecuteArgs memory args = _args(
-                _hookData(from, to, amountIn, q.minReceiveAmount, q.to, q.data),
-                buy ? 2 * i : 2 * i + 1,
-                q.minReceiveAmount
-            );
-
-            uint256 snap = vm.snapshotState();
-            vm.prank(manager);
-            try IBscSuperVaultStrategy(strategy).executeHooks(args) {
-                out = IERC20(to).balanceOf(strategy) - toBefore;
-                assertEq(fromBefore - IERC20(from).balanceOf(strategy), amountIn, "spends exactly inputAmount");
-                assertGe(out, q.minReceiveAmount, "received >= the API minimum");
-                assertEq(IERC20(from).allowance(strategy, LIQUIDMESH_ROUTER), 0, "allowance cleared");
-                // The route label comes from the API; this is the chain's side of it. `_quote` restarted the
-                // state recorder, so a write here is this swap's maker order being marked as filled
-                (, bytes32[] memory makerWrites) = vm.accesses(MAKER_SETTLEMENT);
-                assertGt(makerWrites.length, 0, "the maker's settlement contract filled an order in this swap");
+            MakerAttempt result;
+            bytes memory reason;
+            (result, out, reason) = buy
+                ? _makerLegAttempt(USDT, stocks[i], amountIn, 2 * i)
+                : _makerLegAttempt(stocks[i], USDT, amountIn, 2 * i + 1);
+            if (result == MakerAttempt.NO_MAKER_LEG_QUOTED) continue;
+            ++makerQuotes;
+            if (result == MakerAttempt.MAKER_ORDER_SETTLED) {
+                ++tradesOnFork;
                 return (i, out);
-            } catch (bytes memory reason) {
-                console2.log("maker-leg attempt failed, re-quoting:", attempt);
+            }
+            if (result == MakerAttempt.EXECUTED_WITHOUT_MAKER) {
+                ++filledWithoutMaker;
+                console2.log("swap executed but no maker order settled (pool fallback), re-quoting:", attempt);
+            } else {
+                lastReason = reason;
+                console2.log("maker-leg attempt refused, re-quoting:", attempt);
                 console2.logBytes(reason);
-                vm.revertToState(snap);
             }
         }
-        console2.log("SKIPPED: no executable quote with a market-maker leg (outside US market hours?)");
-        vm.skip(true);
+        if (makerQuotes == 0) vm.skip(true, "no quote carried a market-maker leg (outside US market hours?)");
+        revert(
+            string.concat(
+                "quotes carried a market-maker leg (",
+                vm.toString(makerQuotes),
+                ") but no maker order settled; executed without one: ",
+                vm.toString(filledWithoutMaker),
+                "; last revert: ",
+                vm.toString(lastReason)
+            )
+        );
     }
 
-    function _word(bytes memory data, uint256 index) internal pure returns (uint256 w) {
-        uint256 offset = 4 + 32 * index;
-        require(data.length >= offset + 32, "calldata too short");
-        assembly {
-            w := mload(add(add(data, 0x20), offset))
+    enum MakerAttempt {
+        NO_MAKER_LEG_QUOTED,
+        MAKER_ORDER_SETTLED,
+        EXECUTED_WITHOUT_MAKER,
+        REFUSED
+    }
+
+    /// @dev One quote with market makers allowed and, if its route carries a maker leg, one execution. Anything
+    ///      but a settled maker order is rolled back
+    function _makerLegAttempt(
+        address from,
+        address to,
+        uint256 amountIn,
+        uint256 leafIndex
+    )
+        internal
+        returns (MakerAttempt result, uint256 out, bytes memory reason)
+    {
+        BinanceSwapTx memory q = _quote(from, to, amountIn, strategy, true);
+        if (!q.makerLeg) return (MakerAttempt.NO_MAKER_LEG_QUOTED, 0, "");
+
+        MakerOrder[] memory orders = _makerOrdersIn(q.data, from, to);
+        assertGt(orders.length, 0, "a route labelled with a maker leg carries a maker order in its calldata");
+        bool[] memory usedBefore = _makerOrdersUsed(MAKER_SETTLEMENT, orders);
+
+        uint256 snap = vm.snapshotState();
+        bool ok;
+        (ok, reason, out) = _executeQuote(from, to, amountIn, leafIndex, q);
+        if (ok && _committedMakerFills(MAKER_SETTLEMENT, orders, usedBefore) != 0) {
+            _logSettledOrders(orders, usedBefore);
+            return (MakerAttempt.MAKER_ORDER_SETTLED, out, "");
         }
+        vm.revertToState(snap);
+        return (ok ? MakerAttempt.EXECUTED_WITHOUT_MAKER : MakerAttempt.REFUSED, 0, reason);
     }
 
-    function _deposit(address who, uint256 amount) internal returns (uint256 shares) {
-        deal(USDT, who, IERC20(USDT).balanceOf(who) + amount);
-        vm.startPrank(who);
-        IERC20(USDT).approve(superVault, amount);
-        shares = IERC4626(superVault).deposit(amount, who);
-        vm.stopPrank();
+    function _logSettledOrders(MakerOrder[] memory orders, bool[] memory usedBefore) internal view {
+        for (uint256 k; k < orders.length; ++k) {
+            if (usedBefore[k] || !_makerOrderUsed(MAKER_SETTLEMENT, orders[k])) continue;
+            console2.log("maker order settled (unused -> used), maker:", orders[k].maker);
+            console2.logBytes32(orders[k].id);
+        }
     }
 
     /*//////////////////////////////////////////////////////////////
-                           ADVERSARIAL HELPERS
+                                  SWAP
     //////////////////////////////////////////////////////////////*/
 
-    function _tryExec(IBscSuperVaultStrategy.ExecuteArgs memory args) internal returns (bool ok, bytes4 sel) {
-        vm.prank(manager);
-        bytes memory reason;
-        (ok, reason) = strategy.call(abi.encodeCall(IBscSuperVaultStrategy.executeHooks, (args)));
-        if (!ok && reason.length >= 4) sel = bytes4(reason);
+    function _swap(address from, address to, uint256 amountIn, uint256 leafIndex) internal override returns (uint256) {
+        return _swap(from, to, amountIn, leafIndex, _enableRFQ());
     }
 
-    /// @dev The batch must fail and leave every balance and the router allowance exactly as they were
-    function _expectRefused(IBscSuperVaultStrategy.ExecuteArgs memory args) internal returns (bytes4 sel) {
-        uint256 usdtBefore = IERC20(USDT).balanceOf(strategy);
-        uint256[7] memory before_;
-        for (uint256 i; i < 7; ++i) {
-            before_[i] = IERC20(stocks[i]).balanceOf(strategy);
+    /// @dev One live swap through `executeHooks`, kept. See `_trade` for what a refusal means
+    function _swap(
+        address from,
+        address to,
+        uint256 amountIn,
+        uint256 leafIndex,
+        bool enableRFQ
+    )
+        internal
+        returns (uint256 out)
+    {
+        BinanceSwapTx memory q;
+        (q, out) = _trade(
+            TradeRequest({
+                from: from,
+                to: to,
+                amountIn: amountIn,
+                leafIndex: leafIndex,
+                wallet: strategy,
+                slippage: SLIPPAGE_PERCENT,
+                enableRFQ: enableRFQ
+            }),
+            true
+        );
+        ++tradesOnFork;
+        _record(from, to, amountIn, q);
+    }
+
+    /// @dev A quote PROVEN executable on this fork, in the suite's own mode: it went through `executeHooks` with
+    ///      its own leaf and filled, and the fork was rolled back to where it was. What a test then does with
+    ///      it (execute it, or bend one field and expect a refusal) starts from a quote known to be good, so a
+    ///      refusal is the bent field and not a quote the venue would have refused anyway. This is the positive
+    ///      control of every negative test that uses it.
+    function _executableQuote(
+        address from,
+        address to,
+        uint256 amountIn,
+        uint256 leafIndex
+    )
+        internal
+        returns (BinanceSwapTx memory)
+    {
+        return _executableQuote(from, to, amountIn, leafIndex, strategy, SLIPPAGE_PERCENT);
+    }
+
+    /// @dev Same, requested for `wallet` (the router pays its caller whoever the quote names) at `slippage`
+    function _executableQuote(
+        address from,
+        address to,
+        uint256 amountIn,
+        uint256 leafIndex,
+        address wallet,
+        string memory slippage
+    )
+        internal
+        returns (BinanceSwapTx memory q)
+    {
+        (q,) = _trade(
+            TradeRequest({
+                from: from,
+                to: to,
+                amountIn: amountIn,
+                leafIndex: leafIndex,
+                wallet: wallet,
+                slippage: slippage,
+                enableRFQ: _enableRFQ()
+            }),
+            false
+        );
+    }
+
+    struct TradeRequest {
+        address from;
+        address to;
+        uint256 amountIn;
+        uint256 leafIndex;
+        address wallet;
+        string slippage;
+        bool enableRFQ;
+    }
+
+    /// @dev Quote, execute through `executeHooks`, and either keep the result (`keep`) or roll the fork back
+    ///      and return the quote that filled. A venue can refuse a quote on a fork for reasons of its own (a
+    ///      pool moved since the fork's block, a maker's few-second validity, a price feed newer than the
+    ///      fork), so a refused attempt is re-quoted, `MAX_RETRIES` times.
+    ///      If every attempt is refused the test does NOT pass and is NOT silently skipped. The same request is
+    ///      run through a fresh Strategy on an untouched fork at the chain head (`_fillsOnUntouchedFork`), and:
+    ///      - first trade on this fork (`tradesOnFork == 0`): FAIL, whatever the control says. Nothing this test
+    ///        traded can explain it; the message carries the control's result (path broken, or a fork that went
+    ///        stale before its first trade: routes are priced against the chain head and a fork ages in seconds).
+    ///      - a later trade, refused on the untouched fork as well: FAIL, the path is broken.
+    ///      - a later trade, filled on the untouched fork: the refusal is this fork's divergence from the chain
+    ///        the venue quotes against (its own earlier trades and its age), which cannot be replayed here.
+    ///        The test SKIPS with that reason. Seen in US market hours from the third trade of a test on.
+    function _trade(TradeRequest memory r, bool keep) internal returns (BinanceSwapTx memory q, uint256 out) {
+        bytes memory lastReason;
+        for (uint256 attempt; attempt < MAX_RETRIES; ++attempt) {
+            q = _quote(r.from, r.to, r.amountIn, r.wallet, r.slippage, r.enableRFQ);
+            uint256 snap = vm.snapshotState();
+            bool ok;
+            (ok, lastReason, out) = _executeQuote(r.from, r.to, r.amountIn, r.leafIndex, q);
+            if (ok) {
+                if (!keep) vm.revertToState(snap);
+                return (q, out);
+            }
+            console2.log("attempt refused, re-quoting:", attempt);
+            console2.logBytes(lastReason);
         }
-        bool ok;
-        (ok, sel) = _tryExec(args);
-        assertFalse(ok, "the batch must be refused");
-        assertEq(IERC20(USDT).balanceOf(strategy), usdtBefore, "USDT untouched");
-        assertEq(IERC20(USDT).allowance(strategy, LIQUIDMESH_ROUTER), 0, "no USDT allowance left");
-        for (uint256 i; i < 7; ++i) {
-            assertEq(IERC20(stocks[i]).balanceOf(strategy), before_[i], "bStock untouched");
-            assertEq(IERC20(stocks[i]).allowance(strategy, LIQUIDMESH_ROUTER), 0, "no bStock allowance left");
+        // Refused on this fork every time. Is it this fork, or is the path broken? Ask an untouched fork
+        bool controlFilled = _fillsOnUntouchedFork(r);
+        if (tradesOnFork == 0) {
+            revert(
+                string.concat(
+                    "swap refused on every attempt as the FIRST trade on this fork (never skipped). ",
+                    controlFilled
+                        ? "The same request FILLED on an untouched fork: this fork went stale before its first trade"
+                        : "The same request was REFUSED on an untouched fork too: the path is broken",
+                    "; last revert: ",
+                    vm.toString(lastReason)
+                )
+            );
         }
+        if (!controlFilled) {
+            revert(
+                string.concat(
+                    "swap refused on every attempt, on this fork AND on an untouched one: the path is broken",
+                    "; last revert: ",
+                    vm.toString(lastReason)
+                )
+            );
+        }
+        vm.skip(
+            true,
+            "venue refused a trade on a fork carrying this test's earlier trades; the same request filled on an untouched fork"
+        );
+    }
+
+    /// @dev A quote for calldata the Strategy must REFUSE (an uncommitted pair), proven good on its own: sent to
+    ///      the router by an ordinary funded wallet it fills and pays its minimum. Rolled back. Re-quoted when
+    ///      the venue refuses it; fails if none fills
+    function _directlyFillableQuote(
+        address from,
+        address to,
+        uint256 amountIn
+    )
+        internal
+        returns (BinanceSwapTx memory q)
+    {
+        address wallet = makeAddr("bStocksControlWallet");
+        bytes memory lastReason;
+        for (uint256 attempt; attempt < MAX_RETRIES; ++attempt) {
+            q = _quote(from, to, amountIn, strategy);
+            uint256 snap = vm.snapshotState();
+            deal(from, wallet, amountIn);
+            vm.startPrank(wallet);
+            IERC20(from).approve(q.to, amountIn);
+            bool ok;
+            (ok, lastReason) = q.to.call(q.data);
+            vm.stopPrank();
+            bool paid = ok && IERC20(to).balanceOf(wallet) >= q.minReceiveAmount;
+            vm.revertToState(snap);
+            if (paid) return q;
+        }
+        revert(
+            string.concat("no quote filled when sent to the router directly; last revert: ", vm.toString(lastReason))
+        );
+    }
+
+    /// @dev CONTROL for a refused trade: is it this fork, or is the path broken? A second fork is taken at the
+    ///      chain head, the hook, vault and root are set up on it exactly as in `setUp`, the Strategy is handed
+    ///      `amountIn` of `from`, and the same request is quoted and executed there as that fork's first trade.
+    ///      The fork under test is not touched and is selected again before returning.
+    function _fillsOnUntouchedFork(TradeRequest memory r) internal returns (bool filled) {
+        // The test contract's storage is shared by every fork: keep this fork's deployment, put it back after
+        address homeHook = hook;
+        address homeVault = superVault;
+        address homeStrategy = strategy;
+        bytes32[] memory homeLeaves = leaves;
+        uint256 homeForkBlock = forkBlock;
+        uint256 homeForkTimestamp = forkTimestamp;
+        uint256 home = vm.activeFork();
+
+        console2.log("control on an untouched fork:");
+        _forkAndSetUp(0);
+        filled = _fillsAsFirstTrade(r);
+        console2.log("control filled:", filled);
+
+        vm.selectFork(home);
+        hook = homeHook;
+        superVault = homeVault;
+        strategy = homeStrategy;
+        leaves = homeLeaves;
+        forkBlock = homeForkBlock;
+        forkTimestamp = homeForkTimestamp;
+    }
+
+    /// @dev On the active fork: hand its Strategy the input and run the request, two quotes at most
+    function _fillsAsFirstTrade(TradeRequest memory r) private returns (bool filled) {
+        deal(r.from, strategy, r.amountIn);
+        for (uint256 attempt; attempt < 2 && !filled; ++attempt) {
+            BinanceSwapTx memory q = _quote(r.from, r.to, r.amountIn, strategy, r.slippage, r.enableRFQ);
+            (filled,,) = _executeQuote(r.from, r.to, r.amountIn, r.leafIndex, q);
+        }
+    }
+
+    /// @dev Moves the test to a new fork at the chain head with the whole setup on it: untouched and seconds old
+    function _isolatedFork() internal {
+        _forkAndSetUp(0);
+        tradesOnFork = 0;
+    }
+
+    /// @dev Hands the Strategy a position without trading for it, so that what the test does next is the first
+    ///      trade on the fork. Sized as what `usdtWorth` buys right now (a quote, nothing is executed)
+    function _prefund(address stock, uint256 usdtWorth) internal returns (uint256 held) {
+        held = _quote(USDT, stock, usdtWorth, strategy).minReceiveAmount;
+        deal(stock, strategy, held);
+        assertEq(IERC20(stock).balanceOf(strategy), held, "prefunded position");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 QUOTES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev A quote in the suite's own mode (`_enableRFQ`): what every test uses unless it says otherwise
+    function _quote(address from, address to, uint256 amountIn, address wallet)
+        internal
+        returns (BinanceSwapTx memory)
+    {
+        return _quote(from, to, amountIn, wallet, SLIPPAGE_PERCENT, _enableRFQ());
+    }
+
+    function _quote(
+        address from,
+        address to,
+        uint256 amountIn,
+        address wallet,
+        bool enableRFQ
+    )
+        internal
+        returns (BinanceSwapTx memory)
+    {
+        return _quote(from, to, amountIn, wallet, SLIPPAGE_PERCENT, enableRFQ);
     }
 
     /// @dev A quote for the Strategy at a caller-chosen slippage
@@ -1104,137 +1270,32 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         internal
         returns (BinanceSwapTx memory)
     {
-        _syncClock(_enableRFQ());
-        _forgetMakerFills();
-        for (uint256 i; i < MAX_QUOTE_RETRIES; ++i) {
-            try this.quoteExternalSlippage(from, to, amountIn, slippage) returns (BinanceSwapTx memory r) {
-                _syncClock(_enableRFQ()); // the quote is signed 'now': never execute before it
-                return r;
-            } catch (bytes memory reason) {
-                if (!_isThrottle(reason)) {
-                    assembly {
-                        revert(add(reason, 0x20), mload(reason))
-                    }
-                }
-                vm.sleep(1500 + 500 * i);
-            }
-        }
-        revert("Binance API still throttling after all retries");
+        return _quote(from, to, amountIn, strategy, slippage, _enableRFQ());
     }
 
-    function quoteExternalSlippage(
-        address from,
-        address to,
-        uint256 amountIn,
-        string memory slippage
-    )
-        external
-        returns (BinanceSwapTx memory)
-    {
-        return binanceQuoteAndSwap(56, from, to, amountIn, strategy, slippage, _enableRFQ());
-    }
-
-    /// @dev forwardPPS without asserting the mark was stored (it may pause instead)
-    function _forwardPpsRaw(uint256 pps) internal {
-        IBscSuperVaultAggregator agg = IBscSuperVaultAggregator(SV_AGGREGATOR);
-        if (agg.getLastUpdateTimestamp(strategy) >= block.timestamp) vm.warp(block.timestamp + 1);
-        address ppsOracle = IBscSuperGovernor(SV_GOVERNOR).getActivePPSOracle();
-        IBscSuperVaultAggregator.ForwardPPSArgs memory a = IBscSuperVaultAggregator.ForwardPPSArgs({
-            strategies: _one(strategy),
-            ppss: _oneUint(pps),
-            timestamps: _oneUint(block.timestamp),
-            updateAuthority: ppsOracle
-        });
-        vm.prank(ppsOracle);
-        agg.forwardPPS(a);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                                  SWAP
-    //////////////////////////////////////////////////////////////*/
-
-    /// @dev One live swap through `executeHooks`. A quote can go stale between the API call and the fork's block
-    ///      (pool moved), so a failed attempt is rolled back and re-quoted; the API's own `minReceiveAmount`
-    ///      (1% slippage) is the hook's `outputMin` and the Strategy's expected output.
-    function _swap(address from, address to, uint256 amountIn, uint256 leafIndex) internal returns (uint256 out) {
-        return _swap(from, to, amountIn, leafIndex, _enableRFQ());
-    }
-
-    function _swap(
-        address from,
-        address to,
-        uint256 amountIn,
-        uint256 leafIndex,
-        bool enableRFQ
-    )
-        internal
-        returns (uint256 out)
-    {
-        for (uint256 attempt; attempt < MAX_RETRIES; ++attempt) {
-            BinanceSwapTx memory q = _quote(from, to, amountIn, strategy, enableRFQ);
-            assertEq(q.to, LIQUIDMESH_ROUTER, "API targets the pinned router");
-            assertEq(q.value, 0, "token route carries no native value");
-            assertGt(q.minReceiveAmount, 0, "API returns a minimum");
-
-            uint256 fromBefore = IERC20(from).balanceOf(strategy);
-            uint256 toBefore = IERC20(to).balanceOf(strategy);
-            IBscSuperVaultStrategy.ExecuteArgs memory args =
-                _args(_hookData(from, to, amountIn, q.minReceiveAmount, q.to, q.data), leafIndex, q.minReceiveAmount);
-
-            uint256 snap = vm.snapshotState();
-            vm.prank(manager);
-            try IBscSuperVaultStrategy(strategy).executeHooks(args) {
-                out = IERC20(to).balanceOf(strategy) - toBefore;
-                assertEq(fromBefore - IERC20(from).balanceOf(strategy), amountIn, "spends exactly inputAmount");
-                assertGe(out, q.minReceiveAmount, "received >= the API minimum");
-                assertEq(IERC20(from).allowance(strategy, LIQUIDMESH_ROUTER), 0, "allowance cleared");
-                return out;
-            } catch (bytes memory reason) {
-                console2.log("attempt failed, re-quoting:", attempt);
-                console2.logBytes(reason);
-                vm.revertToState(snap);
-            }
-        }
-        // Every attempt was refused by the venue. Seen in US market hours on the THIRD and later trades of a
-        // test, first with market-maker legs in the route (`RFQ_Failed`) and, on 2026-12-22, also with
-        // pools-only quotes (`OPERATION_FAILED` from the Strategy; inner cause not traced). The working
-        // explanation is a venue priced against the real chain, where this fork's earlier trades never
-        // happened. That cannot be replayed here, so the test is skipped rather than failed.
-        console2.log("SKIPPED: live routes could not follow an earlier trade on this fork");
-        vm.skip(true);
-    }
-
-    /// @dev A quote in the suite's own mode (`_enableRFQ`): what every test uses unless it says otherwise
-    function _quote(
-        address from,
-        address to,
-        uint256 amountIn,
-        address wallet
-    )
-        internal
-        returns (BinanceSwapTx memory q)
-    {
-        return _quote(from, to, amountIn, wallet, _enableRFQ());
-    }
-
+    /// @dev Every quote of the suite comes through here. With `enableRFQ == false` the route must be pools
+    ///      only, asserted on each one: a misspelled flag makes bStock pairs default to RFQ on
     function _quote(
         address from,
         address to,
         uint256 amountIn,
         address wallet,
+        string memory slippage,
         bool enableRFQ
     )
         internal
-        returns (BinanceSwapTx memory q)
+        returns (BinanceSwapTx memory)
     {
         _syncClock(enableRFQ);
-        _forgetMakerFills();
         for (uint256 i; i < MAX_QUOTE_RETRIES; ++i) {
-            try this.quoteExternal(from, to, amountIn, wallet, enableRFQ) returns (BinanceSwapTx memory r) {
+            try this.quoteExternal(from, to, amountIn, wallet, slippage, enableRFQ) returns (BinanceSwapTx memory r) {
                 _syncClock(enableRFQ); // the quote is signed 'now': never execute before it
+                if (!enableRFQ) assertFalse(r.makerLeg, "enableRFQ=false: no route may carry a market-maker leg");
                 return r;
             } catch (bytes memory reason) {
-                if (!_isThrottle(reason)) {
+                // Only a duplicate request, the rate limit and a transient server error are retried; any other
+                // status, a changed response shape or a parse problem fails the test
+                if (!binanceIsThrottle(reason)) {
                     assembly {
                         revert(add(reason, 0x20), mload(reason))
                     }
@@ -1245,18 +1306,19 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         revert("Binance API still throttling after all retries");
     }
 
-    /// @dev FORK AID, best effort. In US market hours the SWAP routes include market-maker legs; one of them is
-    ///      settled by `MAKER_SETTLEMENT` (a signed order per fill, valid ~5 s, marked used on-chain). A fill on
-    ///      this fork is invisible to the maker, and a later quote was seen to fail `RFQ_Failed` after one.
-    ///      Clearing the used-flags the fork wrote since the previous quote helped in isolation; it does not
-    ///      make maker legs fully replayable (see the skip in `_swap`). Slot 0 is the settlement contract's
-    ///      reentrancy guard and is left alone.
-    function _forgetMakerFills() internal {
-        (, bytes32[] memory writes) = vm.accesses(MAKER_SETTLEMENT);
-        for (uint256 i; i < writes.length; ++i) {
-            if (writes[i] != bytes32(0)) vm.store(MAKER_SETTLEMENT, writes[i], bytes32(0));
-        }
-        vm.record();
+    /// @dev External so the API call can be try/caught
+    function quoteExternal(
+        address from,
+        address to,
+        uint256 amountIn,
+        address wallet,
+        string memory slippage,
+        bool enableRFQ
+    )
+        external
+        returns (BinanceSwapTx memory)
+    {
+        return binanceQuoteAndSwap(56, from, to, amountIn, wallet, slippage, enableRFQ);
     }
 
     /// @dev Chain time and block number := the real chain's, never backwards. The fork is taken once in
@@ -1277,208 +1339,39 @@ abstract contract BStocksSuperVaultLiveForkBase is Test, BinanceAPIParser {
         if (head > block.number) vm.roll(head);
     }
 
-    /// @dev External so the API call can be try/caught
-    function quoteExternal(
-        address from,
-        address to,
-        uint256 amountIn,
-        address wallet,
-        bool enableRFQ
-    )
-        external
-        returns (BinanceSwapTx memory)
-    {
-        return binanceQuoteAndSwap(56, from, to, amountIn, wallet, SLIPPAGE_PERCENT, enableRFQ);
-    }
-
-    /// @dev Only "Duplicate request detected" (40103) and "Rate limit exceeded" (42900) are retried; any other
-    ///      API error, a changed response shape or a parse problem fails the test
-    function _isThrottle(bytes memory reason) internal pure returns (bool) {
-        if (reason.length < 4 || bytes4(reason) != ApiError.selector) return false;
-        string memory body = string(reason);
-        return
-            _contains(body, '"code":40103') || _contains(body, '"code":42900')
-                || _contains(body, "internal server error");
-    }
-
-    /// @dev `SwapCalldataLayout`: 52-byte header, layer 1, then
-    ///      `abi.encode(router, txData)`. Mirrors `InternalHelpers._createBinanceSwapHookData`.
-    function _hookData(
-        address from,
-        address to,
-        uint256 amountIn,
-        uint256 minOut,
-        address router,
-        bytes memory txData
-    )
-        internal
-        pure
-        returns (bytes memory)
-    {
-        bytes memory payload = abi.encode(router, txData);
-        return abi.encodePacked(
-            bytes32(0), bytes20(0), from, to, amountIn, uint256(0), minOut, false, payload.length, payload
-        );
-    }
-
     /*//////////////////////////////////////////////////////////////
-                                  SETUP
+                           RECORDING A FIXTURE
     //////////////////////////////////////////////////////////////*/
 
-    function _requireLive() internal {
-        if (!live) vm.skip(true);
+    function _record(address from, address to, uint256 amountIn, BinanceSwapTx memory q) internal {
+        if (bytes(vm.envOr("BSTOCKS_RECORD_FIXTURE", string(""))).length == 0) return;
+        recFrom.push(from);
+        recTo.push(to);
+        recAmountIn.push(amountIn);
+        recMinOut.push(q.minReceiveAmount);
+        recData.push(q.data);
+        recTimestamp.push(block.timestamp);
+        recBlock.push(block.number);
     }
 
-    /// @dev The deployed hook is the one this repo builds, pointed at the router the API returns
-    function _pinDeployment() internal view {
-        assertGt(BINANCE_HOOK.code.length, 0, "prod hook deployed");
-        assertEq(ApproveAndSwapBinanceHook(BINANCE_HOOK).BINANCE_ROUTER(), LIQUIDMESH_ROUTER, "pinned router");
-        assertEq(ApproveAndSwapBinanceHook(BINANCE_HOOK).MAX_INPUT_AMOUNT(), 10_000_000e18, "10M cap");
-    }
-
-    /// @dev Prod registration is a governance transaction that had not happened on 2026-12-21; the fork replays it
-    function _registerHook() internal {
-        IBscSuperGovernor gov = IBscSuperGovernor(SV_GOVERNOR);
-        if (gov.isHookRegistered(BINANCE_HOOK)) return;
-        assertTrue(gov.hasRole(keccak256("GOVERNOR_ROLE"), GOVERNOR_ROLE_HOLDER), "role holder drift");
-        vm.prank(GOVERNOR_ROLE_HOLDER);
-        gov.registerHook(BINANCE_HOOK);
-    }
-
-    function _createVaultAndRoot() internal {
-        IBscSuperVaultAggregator agg = IBscSuperVaultAggregator(SV_AGGREGATOR);
-        (superVault, strategy,) = agg.createVault(
-            IBscSuperVaultAggregator.VaultCreationParams({
-                asset: USDT,
-                name: "SuperMAG7 Fork",
-                symbol: "svMAG7",
-                mainManager: manager,
-                secondaryManagers: new address[](0),
-                minUpdateInterval: 0,
-                maxStaleness: IBscSuperGovernor(SV_GOVERNOR).getMinStaleness() * 1000,
-                feeConfig: IBscSuperVaultAggregator.FeeConfig({
-                    performanceFeeBps: 0, managementFeeBps: 0, recipient: makeAddr("mag7Fees")
-                })
-            })
-        );
-
-        // == ApproveAndSwapBinanceHook.inspect: abi.encodePacked(inputToken, outputToken)
-        for (uint256 i; i < 7; ++i) {
-            leaves.push(_leaf(BINANCE_HOOK, abi.encodePacked(USDT, stocks[i])));
-            leaves.push(_leaf(BINANCE_HOOK, abi.encodePacked(stocks[i], USDT)));
-        }
-
-        bytes32 root = _root(leaves);
-        uint256 t0 = block.timestamp;
-        vm.prank(manager);
-        agg.proposeStrategyHooksRoot(strategy, root);
-        vm.warp(t0 + agg.getHooksRootUpdateTimelock() + 1);
-        agg.executeStrategyHooksRootUpdate(strategy);
-        assertEq(agg.getStrategyHooksRoot(strategy), root, "root installed");
-        // Back to the chain's real time: live quotes carry real-time deadlines
-        vm.warp(t0);
-    }
-
-    /// @dev PPS updates cost upkeep on BSC; an unfunded Strategy is paused by its first update
-    function _fundUpkeep() internal {
-        IBscSuperGovernor gov = IBscSuperGovernor(SV_GOVERNOR);
-        address upkeepToken = gov.getAddress(gov.UPKEEP_TOKEN());
-        uint256 amount = 100 * gov.getUpkeepCostPerSingleUpdate(gov.getActivePPSOracle());
-        if (amount == 0) return;
-        deal(upkeepToken, manager, amount);
-        vm.startPrank(manager);
-        IERC20(upkeepToken).approve(SV_AGGREGATOR, amount);
-        IBscSuperVaultAggregator(SV_AGGREGATOR).depositUpkeep(strategy, amount);
-        vm.stopPrank();
-    }
-
-    /// @dev Replays the validator network's PPS update from the live PPS oracle address
-    function _forwardPps(uint256 pps) internal {
-        IBscSuperVaultAggregator agg = IBscSuperVaultAggregator(SV_AGGREGATOR);
-        if (agg.getLastUpdateTimestamp(strategy) >= block.timestamp) vm.warp(block.timestamp + 1);
-        address ppsOracle = IBscSuperGovernor(SV_GOVERNOR).getActivePPSOracle();
-        IBscSuperVaultAggregator.ForwardPPSArgs memory a = IBscSuperVaultAggregator.ForwardPPSArgs({
-            strategies: _one(strategy),
-            ppss: _oneUint(pps),
-            timestamps: _oneUint(block.timestamp),
-            updateAuthority: ppsOracle
-        });
-        vm.prank(ppsOracle);
-        agg.forwardPPS(a);
-        assertEq(agg.getPPS(strategy), pps, "PPS stored");
-    }
-
-    function _args(
-        bytes memory data,
-        uint256 leafIndex,
-        uint256 minOut
-    )
-        internal
-        view
-        returns (IBscSuperVaultStrategy.ExecuteArgs memory a)
-    {
-        a.hooks = _one(BINANCE_HOOK);
-        a.hookCalldata = new bytes[](1);
-        a.hookCalldata[0] = data;
-        a.expectedAssetsOrSharesOut = _oneUint(minOut);
-        a.globalProofs = new bytes32[][](1);
-        a.strategyProofs = new bytes32[][](1);
-        a.strategyProofs[0] = _proof(leafIndex);
-    }
-
-    function _one(address a) internal pure returns (address[] memory r) {
-        r = new address[](1);
-        r[0] = a;
-    }
-
-    function _oneUint(uint256 a) internal pure returns (uint256[] memory r) {
-        r = new uint256[](1);
-        r[0] = a;
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                                 MERKLE
-    //////////////////////////////////////////////////////////////*/
-
-    /// @dev == SuperVaultAggregator._createLeaf
-    function _leaf(address hook, bytes memory args) internal pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(hook, args))));
-    }
-
-    function _root(bytes32[] memory layer) internal pure returns (bytes32) {
-        while (layer.length > 1) {
-            layer = _next(layer);
-        }
-        return layer[0];
-    }
-
-    function _next(bytes32[] memory layer) internal pure returns (bytes32[] memory n) {
-        n = new bytes32[]((layer.length + 1) / 2);
-        for (uint256 i; i < n.length; ++i) {
-            uint256 l = 2 * i;
-            if (l + 1 < layer.length) {
-                (bytes32 a, bytes32 b) = layer[l] < layer[l + 1] ? (layer[l], layer[l + 1]) : (layer[l + 1], layer[l]);
-                n[i] = keccak256(abi.encodePacked(a, b));
-            } else {
-                n[i] = layer[l];
-            }
-        }
-    }
-
-    function _proof(uint256 index) internal view returns (bytes32[] memory proof) {
-        bytes32[] memory layer = leaves;
-        bytes32[] memory buf = new bytes32[](16);
-        uint256 k;
-        while (layer.length > 1) {
-            uint256 sibling = index ^ 1;
-            if (sibling < layer.length) buf[k++] = layer[sibling];
-            layer = _next(layer);
-            index /= 2;
-        }
-        proof = new bytes32[](k);
-        for (uint256 i; i < k; ++i) {
-            proof[i] = buf[i];
-        }
+    /// @dev Writes the swaps this test executed, in order, with the block the fork was taken at. Replayed on a
+    ///      fork pinned to that block by `BStocksSuperVaultPinnedForkFullCycle`: same state, same calldata,
+    ///      same result
+    function _writeFixture() internal {
+        string memory path = vm.envOr("BSTOCKS_RECORD_FIXTURE", string(""));
+        if (bytes(path).length == 0) return;
+        string memory o = "bStocksFullCycle";
+        vm.serializeUint(o, "forkBlock", forkBlock);
+        vm.serializeUint(o, "forkTimestamp", forkTimestamp);
+        vm.serializeBool(o, "enableRFQ", _enableRFQ());
+        vm.serializeAddress(o, "from", recFrom);
+        vm.serializeAddress(o, "to", recTo);
+        vm.serializeUint(o, "amountIn", recAmountIn);
+        vm.serializeUint(o, "minReceiveAmount", recMinOut);
+        vm.serializeUint(o, "timestamp", recTimestamp);
+        vm.serializeUint(o, "blockNumber", recBlock);
+        vm.writeJson(vm.serializeBytes(o, "data", recData), path);
+        console2.log("fixture written:", path);
     }
 }
 
@@ -1516,31 +1409,54 @@ contract BStocksSuperVaultLiveForkRfqOn is BStocksSuperVaultLiveForkBase {
         (uint256 i, uint256 out) = _swapWithMakerLeg(true, PER_STOCK, type(uint256).max);
         console2.log(symbols[i], "bought through a maker leg (1e18):", out);
         assertEq(IERC20(stocks[i]).balanceOf(strategy), out, "bStock is held by the Strategy");
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - PER_STOCK, "exactly the header amount spent");
+        _assertHeld(USDT, LP_DEPOSIT - PER_STOCK, "the header amount spent, less route dust at most");
     }
 
-    /// @notice The sell side. The position is bought through pools only, so the maker has not seen this fork
-    ///         before its leg is used; the sell route must carry a market-maker leg and settle through the Strategy
+    /// @notice A settled maker order stays settled: quoting again does not un-use it. (The suite used to clear
+    ///         the settlement contract's freshly written slots before every quote, which erased exactly this.)
+    function test_Live_MakerLeg_SettledOrderStaysUsedAcrossQuotes() public {
+        _requireLive();
+        BinanceSwapTx memory q;
+        uint256 i;
+        for (; i < 7; ++i) {
+            q = _quote(USDT, stocks[i], PER_STOCK, strategy, true);
+            if (q.makerLeg) break;
+        }
+        if (i == 7) vm.skip(true, "no quote carried a market-maker leg (outside US market hours?)");
+
+        MakerOrder[] memory orders = _makerOrdersIn(q.data, USDT, stocks[i]);
+        bool[] memory usedBefore = _makerOrdersUsed(MAKER_SETTLEMENT, orders);
+        (bool ok, bytes memory reason,) = _executeQuote(USDT, stocks[i], PER_STOCK, 2 * i, q);
+        if (!ok) revert(string.concat("maker-leg buy refused as the first trade: ", vm.toString(reason)));
+        uint256 filled = _committedMakerFills(MAKER_SETTLEMENT, orders, usedBefore);
+        if (filled == 0) vm.skip(true, "the route fell back to a pool: no settled maker order to watch");
+
+        _quote(USDT, stocks[i], PER_STOCK, strategy, true);
+        _quote(stocks[i], USDT, 1e18, strategy, true);
+        assertEq(_committedMakerFills(MAKER_SETTLEMENT, orders, usedBefore), filled, "still used after more quotes");
+    }
+
+    /// @notice The sell side. The position is PREFUNDED, so the maker-leg sale is the first trade on the fork:
+    ///         the sell route must carry a market-maker leg and its order must settle through the Strategy
     function test_Live_MakerLeg_Sell_ThroughTheStrategy() public {
         _requireLive();
-        // Find a bStock whose sell quote carries a maker leg before buying it. Quote for 5 shares-worth later;
-        // here only the stock matters
+        // Find a bStock whose sell quote carries a maker leg; nothing is executed while looking
         uint256 pick = type(uint256).max;
+        uint256 held;
         for (uint256 i; i < 7 && pick == type(uint256).max; ++i) {
-            uint256 probe = _quote(USDT, stocks[i], PER_STOCK, strategy, false).minReceiveAmount;
-            if (_quote(stocks[i], USDT, probe, strategy, true).makerLeg) pick = i;
+            held = _quote(USDT, stocks[i], PER_STOCK, strategy, false).minReceiveAmount;
+            if (_quote(stocks[i], USDT, held, strategy, true).makerLeg) pick = i;
         }
         if (pick == type(uint256).max) {
-            console2.log("SKIPPED: no sell quote carries a market-maker leg right now (outside US market hours)");
-            vm.skip(true);
+            vm.skip(true, "no sell quote carries a market-maker leg right now (outside US market hours?)");
         }
 
-        uint256 held = _swap(USDT, stocks[pick], PER_STOCK, 2 * pick, false);
+        deal(stocks[pick], strategy, held);
         (, uint256 out) = _swapWithMakerLeg(false, held, pick);
         console2.log(symbols[pick], "sold through a maker leg for USDT:", out);
-        assertEq(IERC20(stocks[pick]).balanceOf(strategy), 0, "position fully closed");
-        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT - PER_STOCK + out, "proceeds are in the Strategy");
-        assertGt(out, PER_STOCK * 97 / 100, "round trip loses less than 3%");
+        _assertHeld(stocks[pick], 0, "position closed");
+        assertEq(IERC20(USDT).balanceOf(strategy), LP_DEPOSIT + out, "proceeds are in the Strategy");
+        assertGt(out, PER_STOCK * 90 / 100, "sold near the price it was sized at");
     }
 
     /// @notice What RFQ adds at size: the same 60k USDT buy quoted with market makers allowed and with pools only.

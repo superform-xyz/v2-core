@@ -16,8 +16,9 @@ env:
   ETHEREUM_RPC_URL: ${{ secrets.ETHEREUM_RPC_URL }}
   BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
   BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
-  BINANCE_WEB3_API_KEY: ${{ secrets.BINANCE_WEB3_API_KEY }}
-  BINANCE_WEB3_SECRET_KEY: ${{ secrets.BINANCE_WEB3_SECRET_KEY }}
+  # BINANCE_WEB3_API_KEY / BINANCE_WEB3_SECRET_KEY are deliberately NOT exported here: the only suites that call
+  # the Binance API (BStocksSuperVaultLiveFork, BinanceHookE2E) are excluded from `make ftest-ci`, so no job in
+  # this workflow uses them. A job that runs the live suite must set them in its OWN `env`, not workflow-wide.
   ARBITRUM_RPC_URL: ${{ secrets.ARBITRUM_RPC_URL }}
   POLYGON_RPC_URL: ${{ secrets.POLYGON_RPC_URL }}
   FLARE_RPC_URL: ${{ secrets.FLARE_RPC_URL }}

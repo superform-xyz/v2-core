@@ -5,8 +5,11 @@
 # Called from BinanceAPIParser.sol through `vm.ffi`. Prints the raw JSON body to stdout.
 #
 # Args: <binanceChainId> <fromTokenAddress> <toTokenAddress> <amount> <userWalletAddress> <slippagePercent> <enableRFQ>
+#       [--print-query]
 #       <enableRFQ> is `true` or `false`. The API only reads the key spelled `enableRFQ`; any other casing is
 #       ignored and bStock pairs then default to RFQ on (market-maker legs in the route).
+#       --print-query prints the exact query string that would be signed and sent, and exits: no credentials
+#       are read and no request is made. A deterministic test pins the parameter names with it.
 # Env:  BINANCE_WEB3_API_KEY, BINANCE_WEB3_SECRET_KEY (required)
 #       BINANCE_WEB3_API_BASE (optional, default https://web3.binance.com/build)
 #
@@ -23,9 +26,8 @@ AMOUNT="${4:?amount}"
 WALLET="${5:?userWalletAddress}"
 SLIPPAGE="${6:?slippagePercent}"
 ENABLE_RFQ="${7:?enableRFQ}"
+MODE="${8:-}"
 
-API_KEY="${BINANCE_WEB3_API_KEY:?BINANCE_WEB3_API_KEY not set}"
-SECRET_KEY="${BINANCE_WEB3_SECRET_KEY:?BINANCE_WEB3_SECRET_KEY not set}"
 BASE_URL="${BINANCE_WEB3_API_BASE:-https://web3.binance.com/build}"
 RECV_WINDOW="${BINANCE_WEB3_RECV_WINDOW:-15000}"
 
@@ -39,6 +41,7 @@ RECV_WINDOW="${BINANCE_WEB3_RECV_WINDOW:-15000}"
 [[ "$SLIPPAGE" =~ ^[0-9]{1,3}(\.[0-9]{1,4})?$ ]] || { echo "bad slippagePercent: $SLIPPAGE" >&2; exit 2; }
 [[ "$ENABLE_RFQ" =~ ^(true|false)$ ]] || { echo "bad enableRFQ: $ENABLE_RFQ" >&2; exit 2; }
 [[ "$RECV_WINDOW" =~ ^[0-9]{1,6}$ ]] || { echo "bad recvWindow: $RECV_WINDOW" >&2; exit 2; }
+[[ -z "$MODE" || "$MODE" == "--print-query" ]] || { echo "bad mode: $MODE" >&2; exit 2; }
 
 # The signed request carries the API key; never let a stray env var redirect it off binance.com.
 if [[ "$BASE_URL" != https://web3.binance.com/* && "${BINANCE_WEB3_API_ALLOW_CUSTOM_BASE:-}" != "1" ]]; then
@@ -49,6 +52,14 @@ fi
 API_PATH="/api/v1/dex/aggregator/quote-and-swap"
 # Alphabetical key order (matches the SDK's url-encoded query string).
 QUERY="amount=${AMOUNT}&binanceChainId=${CHAIN_ID}&enableRFQ=${ENABLE_RFQ}&fromTokenAddress=${FROM_TOKEN}&slippagePercent=${SLIPPAGE}&toTokenAddress=${TO_TOKEN}&userWalletAddress=${WALLET}&vendor=LiquidMesh"
+
+if [[ "$MODE" == "--print-query" ]]; then
+    printf '%s' "$QUERY"
+    exit 0
+fi
+
+API_KEY="${BINANCE_WEB3_API_KEY:?BINANCE_WEB3_API_KEY not set}"
+SECRET_KEY="${BINANCE_WEB3_SECRET_KEY:?BINANCE_WEB3_SECRET_KEY not set}"
 
 if date --version >/dev/null 2>&1; then
     TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"            # GNU
