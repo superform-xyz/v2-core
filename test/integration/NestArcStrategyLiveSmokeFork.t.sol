@@ -301,9 +301,9 @@ contract NestArcStrategyLiveSmokeFork is Test {
     }
 
     /// @notice The whole carry through the Strategy, every hook at its prod address (the Nest hooks as deployed and
-    ///         registered on Arc, the Morpho hooks and ApproveERC20Hook 0x17Dd through the replayed steps): cirBTC
-    /// collateral -> borrow USDC -> nOPAL (real attestation) in ONE call, then request -> Nest fill -> claim -> repay
-    /// from claim + reserve -> collateral back.
+    ///         registered on Arc, the Morpho hooks and ApproveERC20Hook 0x17Dd through the replayed steps):
+    ///         cirBTC collateral -> borrow USDC -> nOPAL (real attestation) in ONE call, then request -> Nest fill
+    ///         -> claim -> repay from claim + reserve -> collateral back.
     function test_LiveSmoke_Carry_CirBtcBorrowUsdcIntoNopal_AndUnwind() public {
         _bootPilot();
         _logPilotLeaves();
