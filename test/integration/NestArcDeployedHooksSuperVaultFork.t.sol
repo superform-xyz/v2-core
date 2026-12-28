@@ -66,23 +66,30 @@ interface IYieldSourceOracleView {
         );
 }
 
-/// @title NestArcDeployedHooksSuperVaultFork
+/// @title NestArcDeployedHooksSuperVaultForkBase
 /// @author Superform Labs
 /// @notice The Nest hooks AS DEPLOYED on Arc prod, driven through a SuperVault: an LP deposits USDC, the Strategy
 ///         invests it in Nest nOPAL, the yield is published as PPS, the LP asks for everything back, the Strategy
 ///         exits Nest (request, partial fill, resize, fill, claim) and the LP withdraws its deposit plus the yield.
+/// @dev Two fixtures run these flows:
+///      - `NestArcDeployedHooksSuperVaultFork`: pinned AFTER both prod `registerHook` txs (blocks 36,833,064 and
+///        36,833,078). The Nest hooks are the registered prod contracts; SuperGovernor is never impersonated.
+///      - `NestArcDeployedHooksPreRegistrationFork`: the historical fixture, pinned between the deploy and the
+///        registration, where `registerHook` is replayed by pranking the GOVERNOR_ROLE holder.
 /// @dev Unlike `NestArcStrategyLiveSmokeFork` and `SuperCircBtcArcCarryFork`, nothing is deployed here: the
 ///      Nest hooks are the contracts at their prod addresses, checked byte for byte against
 ///      `script/locked-bytecode/`.
-/// @dev LIVE ON ARC at the pinned block (after the Nest deploy, block 36,807,846): both Nest hooks; Nest's nOPAL
-///      vault, compliance proxy and Predicate registry (every attestation is validated by the live registry);
-///      the SuperVaultAggregator, SuperGovernor, `createVault`, the root timelock, the SuperVault's
-///      deposit / requestRedeem / fulfil / withdraw; ApproveERC20Hook 0x1851, RequestRedeem7540VaultHook and
-///      Redeem7540VaultHook, which are already registered.
+/// @dev APPROVE HOOK: THE REGISTERED ONE, NOT THE MANIFEST ONE. The exit's approve leg uses ApproveERC20Hook
+///      0x1851...8d9E, the legacy deployment registered on Arc's prod SuperGovernor. `manifests/hooks.json` and
+///      `script/output/prod/5042/Arc-latest.json` name 0x17Dd...9fA4 instead: different bytecode, NOT registered.
+///      A route built from the manifest is refused with INVALID_HOOK
+///      (`test_Deployed_ManifestApproveErc20Hook_RefusedByTheStrategy`). These flows therefore do NOT prove the
+///      manifest route; manifest, registry and Merkle root have to be aligned before a pilot.
+/// @dev LIVE ON ARC at the pinned block: both Nest hooks; Nest's nOPAL vault, compliance proxy and Predicate
+///      registry (every attestation is validated by the live registry); the SuperVaultAggregator, SuperGovernor,
+///      `createVault`, the root timelock, the SuperVault's deposit / requestRedeem / fulfil / withdraw;
+///      ApproveERC20Hook 0x1851, RequestRedeem7540VaultHook and Redeem7540VaultHook, which are registered.
 /// @dev FORK SETUP:
-///      - REGISTRATION REPLAY: the two Nest `registerHook` calls are still pending on Arc, so they are replayed by
-///        pranking the GOVERNOR_ROLE holder. `test_Deployed_Unregistered_RefusedByTheStrategy` shows the state
-///        before that step;
 ///      - TEST ATTESTER: Nest's signing key is not available, so the registry owner registers a test key. Caller
 ///        binding, expiry, single use and the signature are still checked by the live registry;
 ///      - USDC STAND-IN: Arc USDC is a facade over the native balance (a precompile revm lacks), so a plain
@@ -91,7 +98,7 @@ interface IYieldSourceOracleView {
 ///      - NOPAL YIELD: the rate does not move at a pinned block, so Nest's accountant is mocked;
 ///      - PPS: the validator update is replayed by pranking the live PPS oracle (`forwardPPS`).
 /// @dev The fork vault has zero fees and default PPS limits. It is not a production configuration.
-contract NestArcDeployedHooksSuperVaultFork is Test {
+abstract contract NestArcDeployedHooksSuperVaultForkBase is Test {
     using Math for uint256;
 
     struct Attestation {
@@ -104,9 +111,6 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     /*//////////////////////////////////////////////////////////////
                               LIVE ARC
     //////////////////////////////////////////////////////////////*/
-
-    /// @dev After both Nest deploy txs (36,807,842 and 36,807,846)
-    uint256 internal constant ARC_FORK_BLOCK = 36_810_000;
 
     /// @dev script/output/prod/5042/Arc-latest.json
     address internal constant NEST_DEPOSIT_HOOK = 0x94A20AFfFa0cE7257445a1eC644043A6Be0d3C24;
@@ -121,8 +125,10 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     address internal constant PREDICATE_GATE = 0xAc002355Fe37C73e9E53BE8296D4A75eeCC257ef;
     address internal constant NEST_ACCOUNTANT = 0x2afa49257C960dB6d9D7114EEb085c2db1CCD98e;
 
-    /// @dev Already registered on Arc's SuperGovernor
+    /// @dev Already registered on Arc's SuperGovernor. The legacy ApproveERC20Hook, NOT the manifest's
     address internal constant APPROVE_ERC20_HOOK = 0x1851A98471ADE4a115B6FB7bd42934a200e58d9E;
+    /// @dev The ApproveERC20Hook that manifests/hooks.json and Arc-latest.json name. Not registered on Arc prod
+    address internal constant MANIFEST_APPROVE_ERC20_HOOK = 0x17DdFE8988cF71BBd672e5daFc4f6D02Cf279fA4;
     address internal constant REQUEST_REDEEM_HOOK = 0x343Cd015339Be39d62d220313654600BbC24cd08;
     address internal constant REDEEM_HOOK = 0xAaBdD86B2cE655422F319C22765e26CfA6873943;
 
@@ -143,6 +149,7 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     uint256 internal constant LEAF_REQUEST = 2;
     uint256 internal constant LEAF_UPDATE = 3;
     uint256 internal constant LEAF_REDEEM = 4;
+    uint256 internal constant LEAF_APPROVE_MANIFEST = 5;
 
     uint256 internal constant LP_DEPOSIT = 10_000e6;
     uint256 internal constant YIELD_BPS = 10_050; // +0.50% nOPAL mark
@@ -161,8 +168,14 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
     uint256 internal attestationNonce;
     bytes32[] internal leaves;
 
+    /// @dev The Arc block the fixture is pinned at
+    function _forkBlock() internal pure virtual returns (uint256);
+
+    /// @dev Both Nest hooks registered on SuperGovernor: read from the chain, or replayed on the historical fork
+    function _registerNestHooks() internal virtual;
+
     function setUp() public {
-        vm.createSelectFork(vm.envString("ARC_RPC_URL"), ARC_FORK_BLOCK);
+        vm.createSelectFork(vm.envString("ARC_RPC_URL"), _forkBlock());
         assertEq(block.chainid, 5042, "fork is Arc");
 
         // fork-only: USDC stand-in, and nOPAL's redemption liquidity re-seeded on it
@@ -173,42 +186,6 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         _registerTestAttester();
         _createVaultAndRoot();
         _refreshPps();
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                         1. THE DEPLOYED CONTRACTS
-    //////////////////////////////////////////////////////////////*/
-
-    /// @notice The code at both prod addresses is the locked build: identical except the two immutable words,
-    ///         which hold the hook's subtype. Neither hook is registered yet.
-    function test_Deployed_CodeMatchesLockedBytecode_NotRegisteredYet() public view {
-        _assertLockedCode(NEST_DEPOSIT_HOOK, "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540);
-        _assertLockedCode(NEST_UPDATE_HOOK, "UpdateRedeemNestVaultHook", HookSubTypes.CANCEL_REDEEM_REQUEST);
-
-        assertEq(uint8(IBaseHookView(NEST_DEPOSIT_HOOK).hookType()), uint8(ISuperHook.HookType.INFLOW), "INFLOW");
-        assertEq(
-            uint8(IBaseHookView(NEST_UPDATE_HOOK).hookType()), uint8(ISuperHook.HookType.NONACCOUNTING), "NONACCOUNTING"
-        );
-
-        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
-        assertFalse(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook not registered yet");
-        assertFalse(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook not registered yet");
-        assertTrue(gov.isHookRegistered(APPROVE_ERC20_HOOK), "ApproveERC20Hook 0x1851 registered");
-        assertTrue(gov.isHookRegistered(REQUEST_REDEEM_HOOK), "RequestRedeem7540VaultHook registered");
-        assertTrue(gov.isHookRegistered(REDEEM_HOOK), "Redeem7540VaultHook registered");
-    }
-
-    /// @notice Today, before `registerHook`: a valid leaf for the deployed deposit hook is still refused by the
-    ///         Strategy, and nothing moves.
-    function test_Deployed_Unregistered_RefusedByTheStrategy() public {
-        _lpDeposit(lp, LP_DEPOSIT);
-        IArcSuperVaultStrategy.ExecuteArgs memory a =
-            _args1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
-        vm.prank(manager);
-        vm.expectRevert(IArcSuperVaultStrategy.INVALID_HOOK.selector);
-        IArcSuperVaultStrategy(strategy).executeHooks(a);
-        assertEq(IERC20(ARC_USDC).balanceOf(strategy), LP_DEPOSIT, "USDC untouched");
-        assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "no nOPAL");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -327,6 +304,9 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         INestVault(NEST_VAULT).fulfillRedeem(strategy, half);
         uint256 claimQuote = INestVault(NEST_VAULT).maxWithdraw(strategy);
         uint256 idleBefore = IERC20(ARC_USDC).balanceOf(strategy);
+        uint256 nopalBefore = IERC20(NOPAL).balanceOf(strategy);
+        uint256 previewedMint = INestQuote(NEST_VAULT).previewDeposit(claimQuote);
+        assertEq(nopalBefore, nopal - half, "the unexited nOPAL is held");
         {
             address[] memory hooks = new address[](2);
             hooks[0] = REDEEM_HOOK;
@@ -339,12 +319,12 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
             idx[1] = LEAF_DEPOSIT;
             uint256[] memory floors = new uint256[](2);
             floors[0] = claimQuote;
-            floors[1] = INestQuote(NEST_VAULT).previewDeposit(claimQuote);
+            floors[1] = previewedMint;
             vm.prank(manager);
             IArcSuperVaultStrategy(strategy).executeHooks(_args(hooks, datas, idx, floors));
         }
         assertEq(IERC20(ARC_USDC).balanceOf(strategy), idleBefore, "exactly the claim was redeposited");
-        assertGt(IERC20(NOPAL).balanceOf(strategy), half, "nOPAL back above the unexited half");
+        assertEq(IERC20(NOPAL).balanceOf(strategy) - nopalBefore, previewedMint, "minted exactly the previewed nOPAL");
         assertEq(INestVault(NEST_VAULT).maxWithdraw(strategy), 0, "nothing left claimable");
 
         // NAV still covers both LPs at the published PPS
@@ -352,8 +332,8 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         uint256 owed = _theoreticalAssets(supply);
         uint256 navNow = _nav();
         console2.log("NAV / supply x PPS (USDC):", navNow, owed);
-        assertGe(navNow + 3, owed, "NAV covers both LPs at the published PPS");
-        assertLe(navNow - owed, _ppsRoundingBound(supply) + 3, "short only by the PPS truncation");
+        assertLe(owed, navNow + 3, "NAV covers both LPs at the published PPS");
+        assertLe(navNow, owed + _ppsRoundingBound(supply) + 3, "above it only by the PPS truncation");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -438,17 +418,25 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         _lpDeposit(lp, LP_DEPOSIT);
         _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
         uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+        uint256 value = INestVault(NEST_VAULT).convertToAssets(nopal);
+        assertGt(value, 0, "a position to value");
+
+        // held: both oracles see it
+        assertApproxEqAbs(
+            IYieldSourceOracleView(ERC4626_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy), value, 1, "4626: held"
+        );
+        assertApproxEqAbs(
+            IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy), value, 1, "7540: held"
+        );
+
         _approveAndRequest(nopal);
 
+        // requested: the 4626 oracle answers (no revert) with zero, the 7540 oracle with the full value
+        uint256 v4626 = IYieldSourceOracleView(ERC4626_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy);
         uint256 v7540 = IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy);
-        assertApproxEqAbs(v7540, INestVault(NEST_VAULT).convertToAssets(nopal), 1, "7540: pending valued");
-
-        try IYieldSourceOracleView(ERC4626_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy) returns (uint256 v) {
-            console2.log("4626 oracle / 7540 oracle after the request:", v, v7540);
-            assertEq(v, 0, "4626: the requested nOPAL is invisible");
-        } catch {
-            console2.log("4626 oracle reverts on the Nest vault; 7540 oracle values it at", v7540);
-        }
+        console2.log("4626 oracle / 7540 oracle after the request:", v4626, v7540);
+        assertEq(v4626, 0, "4626: the requested nOPAL is invisible");
+        assertApproxEqAbs(v7540, value, 1, "7540: pending valued in full");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -486,8 +474,8 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         _forwardPps(nav.mulDiv(precision, IERC20(superVault).totalSupply()));
     }
 
-    /// @dev The oracle's breakdown is in the expected bucket (nOPAL shares valued at Nest's rate), and its total
-    ///      matches the balance sheet built from Nest's own reads
+    /// @dev The oracle's breakdown is in the expected bucket (held and pending nOPAL at Nest's rate, claimable at
+    ///      the payout locked by the fill), and its total matches the balance sheet built from Nest's own reads
     function _checkpoint(
         string memory tag,
         uint256 heldShares,
@@ -507,9 +495,14 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         assertApproxEqAbs(
             pend, INestVault(NEST_VAULT).convertToAssets(pendingShares), 1, string.concat(tag, ": pending")
         );
-        assertApproxEqAbs(
-            claim, INestVault(NEST_VAULT).convertToAssets(claimableShares), 1, string.concat(tag, ": claimable")
+        // a fill locks its payout: claimable shares are valued at what Nest will pay (`maxWithdraw`), which is
+        // what the 7540 oracle reads, and not at the current rate
+        assertEq(
+            INestVault(NEST_VAULT).claimableRedeemRequest(0, strategy),
+            claimableShares,
+            string.concat(tag, ": claimable shares")
         );
+        assertEq(claim, INestVault(NEST_VAULT).maxWithdraw(strategy), string.concat(tag, ": claimable == maxWithdraw"));
         assertEq(
             held + pend + claim,
             IYieldSourceOracleView(ERC7540_ORACLE).getTVLByOwnerOfShares(NEST_VAULT, strategy),
@@ -612,6 +605,8 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
         uint256 navHeld = _nav();
         console2.log("4626 oracle, nOPAL held: oracle NAV / balance sheet:", _oracleNav(), navHeld);
+        assertApproxEqAbs(navHeld, LP_DEPOSIT, 2, "held: the balance sheet is the LP's deposit");
+        assertApproxEqAbs(_oracleNav(), navHeld, 1, "held: the 4626 oracle values the position");
 
         _approveAndRequest(nopal);
         uint256 wrongNav = _oracleNav();
@@ -641,21 +636,13 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
                              SHARED HELPERS
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev The pending governance step, replayed by the live GOVERNOR_ROLE holder
-    function _registerNestHooks() internal {
-        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
-        assertTrue(gov.hasRole(keccak256("GOVERNOR_ROLE"), GOVERNOR_ROLE_HOLDER), "role holder drift");
-        vm.startPrank(GOVERNOR_ROLE_HOLDER);
-        gov.registerHook(NEST_DEPOSIT_HOOK);
-        gov.registerHook(NEST_UPDATE_HOOK);
-        vm.stopPrank();
-        assertTrue(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook registered");
-        assertTrue(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook registered");
-    }
-
     /// @dev On-chain runtime == locked `deployedBytecode`, the immutable words masked; each holds `subType`
     function _assertLockedCode(address hook, string memory name, bytes32 subType) internal view {
-        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/script/locked-bytecode/", name, ".json"));
+        _assertLockedCode(hook, "locked-bytecode", name, subType);
+    }
+
+    function _assertLockedCode(address hook, string memory dir, string memory name, bytes32 subType) internal view {
+        string memory json = vm.readFile(string.concat(vm.projectRoot(), "/script/", dir, "/", name, ".json"));
         bytes memory locked = vm.parseJsonBytes(json, ".deployedBytecode.object");
         bytes memory live = hook.code;
         assertEq(live.length, locked.length, string.concat(name, ": code size"));
@@ -794,6 +781,8 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         leaves.push(_leaf(REQUEST_REDEEM_HOOK, abi.encodePacked(NEST_VAULT)));
         leaves.push(_leaf(NEST_UPDATE_HOOK, abi.encodePacked(NEST_VAULT)));
         leaves.push(_leaf(REDEEM_HOOK, abi.encodePacked(NEST_VAULT)));
+        // the same approve leaf for the manifest's ApproveERC20Hook: committed, and still refused (not registered)
+        leaves.push(_leaf(MANIFEST_APPROVE_ERC20_HOOK, abi.encodePacked(NOPAL, NEST_VAULT)));
 
         IArcSuperVaultAggregator agg = IArcSuperVaultAggregator(SV_AGGREGATOR);
         bytes32 root = _root(leaves);
@@ -969,5 +958,144 @@ contract NestArcDeployedHooksSuperVaultFork is Test {
         for (uint256 i; i < k; ++i) {
             proof[i] = buf[i];
         }
+    }
+}
+
+/// @title NestArcDeployedHooksSuperVaultFork
+/// @author Superform Labs
+/// @notice POST-REGISTRATION fixture: every flow of the base runs against the Nest hooks as registered on Arc's
+///         prod SuperGovernor. No `registerHook` is replayed and SuperGovernor is never impersonated.
+contract NestArcDeployedHooksSuperVaultFork is NestArcDeployedHooksSuperVaultForkBase {
+    /// @dev After both prod `registerHook` txs (36,833,064 and 36,833,078) and the staging deploy (36,813,424)
+    function _forkBlock() internal pure override returns (uint256) {
+        return 36_840_000;
+    }
+
+    /// @dev Nothing to do but check: the registration is on chain
+    function _registerNestHooks() internal view override {
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertTrue(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook registered on prod");
+        assertTrue(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook registered on prod");
+    }
+
+    /// @notice The code at both prod addresses is the locked build (identical except the two immutable words,
+    ///         which hold the hook's subtype), the addresses are the ones in the deployment output, and both
+    ///         hooks are registered.
+    function test_Deployed_CodeMatchesLockedBytecode_Registered() public view {
+        string memory out = vm.readFile(string.concat(vm.projectRoot(), "/script/output/prod/5042/Arc-latest.json"));
+        assertEq(vm.parseJsonAddress(out, ".ApproveAndDepositNestVaultHook"), NEST_DEPOSIT_HOOK, "output: deposit");
+        assertEq(vm.parseJsonAddress(out, ".UpdateRedeemNestVaultHook"), NEST_UPDATE_HOOK, "output: update");
+
+        _assertLockedCode(NEST_DEPOSIT_HOOK, "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540);
+        _assertLockedCode(NEST_UPDATE_HOOK, "UpdateRedeemNestVaultHook", HookSubTypes.CANCEL_REDEEM_REQUEST);
+        assertEq(uint8(IBaseHookView(NEST_DEPOSIT_HOOK).hookType()), uint8(ISuperHook.HookType.INFLOW), "INFLOW");
+        assertEq(
+            uint8(IBaseHookView(NEST_UPDATE_HOOK).hookType()), uint8(ISuperHook.HookType.NONACCOUNTING), "NONACCOUNTING"
+        );
+
+        _registerNestHooks();
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertTrue(gov.isHookRegistered(APPROVE_ERC20_HOOK), "ApproveERC20Hook 0x1851 registered");
+        assertTrue(gov.isHookRegistered(REQUEST_REDEEM_HOOK), "RequestRedeem7540VaultHook registered");
+        assertTrue(gov.isHookRegistered(REDEEM_HOOK), "Redeem7540VaultHook registered");
+    }
+
+    /// @notice The staging deployment: the addresses in the staging output hold the dev locked build.
+    function test_Staging_CodeMatchesLockedBytecodeDev() public view {
+        string memory out = vm.readFile(string.concat(vm.projectRoot(), "/script/output/staging/5042/Arc-latest.json"));
+        _assertLockedCode(
+            vm.parseJsonAddress(out, ".ApproveAndDepositNestVaultHook"),
+            "locked-bytecode-dev",
+            "ApproveAndDepositNestVaultHook",
+            HookSubTypes.ERC7540
+        );
+        _assertLockedCode(
+            vm.parseJsonAddress(out, ".UpdateRedeemNestVaultHook"),
+            "locked-bytecode-dev",
+            "UpdateRedeemNestVaultHook",
+            HookSubTypes.CANCEL_REDEEM_REQUEST
+        );
+    }
+
+    /// @notice THE MANIFEST'S ApproveERC20Hook IS NOT THE REGISTERED ONE. The deployment output names 0x17Dd,
+    ///         which has code but is not registered on Arc's prod SuperGovernor: an approve built from the manifest
+    ///         is refused with INVALID_HOOK even though its leaf is in the Strategy's root. The same calldata
+    ///         through the registered legacy hook (0x1851) executes. Every flow in this file uses 0x1851.
+    function test_Deployed_ManifestApproveErc20Hook_RefusedByTheStrategy() public {
+        string memory out = vm.readFile(string.concat(vm.projectRoot(), "/script/output/prod/5042/Arc-latest.json"));
+        assertEq(vm.parseJsonAddress(out, ".ApproveERC20Hook"), MANIFEST_APPROVE_ERC20_HOOK, "the output names 0x17Dd");
+        assertGt(MANIFEST_APPROVE_ERC20_HOOK.code.length, 0, "0x17Dd is deployed");
+        assertTrue(
+            keccak256(MANIFEST_APPROVE_ERC20_HOOK.code) != keccak256(APPROVE_ERC20_HOOK.code), "different bytecode"
+        );
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertFalse(gov.isHookRegistered(MANIFEST_APPROVE_ERC20_HOOK), "0x17Dd is NOT registered");
+        assertTrue(gov.isHookRegistered(APPROVE_ERC20_HOOK), "0x1851 is registered");
+
+        _lpDeposit(lp, LP_DEPOSIT);
+        _exec1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        uint256 nopal = IERC20(NOPAL).balanceOf(strategy);
+
+        IArcSuperVaultStrategy.ExecuteArgs memory a = _args1(
+            MANIFEST_APPROVE_ERC20_HOOK,
+            abi.encodePacked(bytes32(0), bytes20(0), NOPAL, NEST_VAULT, nopal, false),
+            LEAF_APPROVE_MANIFEST,
+            0
+        );
+        vm.prank(manager);
+        vm.expectRevert(IArcSuperVaultStrategy.INVALID_HOOK.selector);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+        assertEq(IERC20(NOPAL).allowance(strategy, NEST_VAULT), 0, "no allowance given");
+
+        // control: the registered hook, same approve
+        _approveAndRequest(nopal);
+        assertEq(INestVault(NEST_VAULT).pendingRedeemRequest(0, strategy), nopal, "0x1851 route executes");
+    }
+}
+
+/// @title NestArcDeployedHooksPreRegistrationFork
+/// @author Superform Labs
+/// @notice HISTORICAL fixture, pinned after the Nest deploy and before the prod registration: the deployed hooks
+///         are refused by the Strategy, and the base flows run with `registerHook` replayed by pranking the
+///         GOVERNOR_ROLE holder. The post-registration fixture above is the one without impersonation.
+contract NestArcDeployedHooksPreRegistrationFork is NestArcDeployedHooksSuperVaultForkBase {
+    /// @dev After both Nest deploy txs (36,807,842 and 36,807,846), before `registerHook` (36,833,064)
+    function _forkBlock() internal pure override returns (uint256) {
+        return 36_810_000;
+    }
+
+    /// @dev The governance step that was still pending at this block, replayed by the live GOVERNOR_ROLE holder
+    function _registerNestHooks() internal override {
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertTrue(gov.hasRole(keccak256("GOVERNOR_ROLE"), GOVERNOR_ROLE_HOLDER), "role holder drift");
+        vm.startPrank(GOVERNOR_ROLE_HOLDER);
+        gov.registerHook(NEST_DEPOSIT_HOOK);
+        gov.registerHook(NEST_UPDATE_HOOK);
+        vm.stopPrank();
+        assertTrue(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook registered");
+        assertTrue(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook registered");
+    }
+
+    /// @notice At this block the code is already the locked build and neither hook is registered.
+    function test_Deployed_CodeMatchesLockedBytecode_NotRegisteredYet() public view {
+        _assertLockedCode(NEST_DEPOSIT_HOOK, "ApproveAndDepositNestVaultHook", HookSubTypes.ERC7540);
+        _assertLockedCode(NEST_UPDATE_HOOK, "UpdateRedeemNestVaultHook", HookSubTypes.CANCEL_REDEEM_REQUEST);
+
+        IArcGovernorRegistry gov = IArcGovernorRegistry(SV_GOVERNOR);
+        assertFalse(gov.isHookRegistered(NEST_DEPOSIT_HOOK), "deposit hook not registered yet");
+        assertFalse(gov.isHookRegistered(NEST_UPDATE_HOOK), "update hook not registered yet");
+    }
+
+    /// @notice Before `registerHook`: a valid leaf for the deployed deposit hook is still refused by the Strategy,
+    ///         and nothing moves.
+    function test_Deployed_Unregistered_RefusedByTheStrategy() public {
+        _lpDeposit(lp, LP_DEPOSIT);
+        IArcSuperVaultStrategy.ExecuteArgs memory a =
+            _args1(NEST_DEPOSIT_HOOK, _depositData(LP_DEPOSIT, _signedAttestation()), LEAF_DEPOSIT, 1);
+        vm.prank(manager);
+        vm.expectRevert(IArcSuperVaultStrategy.INVALID_HOOK.selector);
+        IArcSuperVaultStrategy(strategy).executeHooks(a);
+        assertEq(IERC20(ARC_USDC).balanceOf(strategy), LP_DEPOSIT, "USDC untouched");
+        assertEq(IERC20(NOPAL).balanceOf(strategy), 0, "no nOPAL");
     }
 }
