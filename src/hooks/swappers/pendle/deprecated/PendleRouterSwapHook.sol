@@ -8,6 +8,7 @@ import { IERC20 } from "@openzeppelin/contracts/interfaces/IERC20.sol";
 
 // Superform
 import { BaseHook } from "../../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../../SuperVaultSupplyPin.sol";
 import {
     ISuperHook,
     ISuperHookResult,
@@ -47,7 +48,13 @@ import { ISuperHookSwap } from "../../../../interfaces/ISuperHookSwap.sol";
 /// @notice         uint256   payload_paramLength = BytesLib.toUint256(data, 189);
 /// @notice         bytes     payload          = BytesLib.slice(data, 221, payload_paramLength);
 /// @custom:deprecated Use PendleUnifiedHook instead which supports all Pendle operations including swap routing for redemptions
-contract PendleRouterSwapHook is BaseHook, ISuperHookSwap, ISuperHookContextAware, ISuperHookInflowOutflow {
+contract PendleRouterSwapHook is
+    BaseHook,
+    SuperVaultSupplyPin,
+    ISuperHookSwap,
+    ISuperHookContextAware,
+    ISuperHookInflowOutflow
+{
 
     /*//////////////////////////////////////////////////////////////
                                  STORAGE
@@ -217,10 +224,12 @@ contract PendleRouterSwapHook is BaseHook, ISuperHookSwap, ISuperHookContextAwar
                                  INTERNAL METHODS
     //////////////////////////////////////////////////////////////*/
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         _setOutAmount(_getBalance(account, data), account);
     }
 
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         _setOutAmount(_getBalance(account, data) - getOutAmount(account), account);
         _setOutToken(BytesLib.toAddress(data, SwapCalldataLayout.OUTPUT_TOKEN_OFFSET), account);
     }
