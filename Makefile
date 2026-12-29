@@ -37,9 +37,11 @@ ftest :; forge test
 # market-maker vault; the live variant also shells out to the Hyperliquid info API with ffi curl. Both run
 # locally via `make ftest`; the mocked unit suites (HyperCoreReadLibTest, HyperCorePerpPositionOracleTest,
 # HyperCoreDeploymentTest) cover CI.
+# HyperCoreOrderHooksFork excluded for the same reason (live precompile reads through the same forwarder);
+# HyperCoreOrderHooksTest and HyperCoreOrderHooksUserOpTest cover the order hooks in CI with mocked reads.
 # CCIPSmartAccountEthToLineaFork excluded too: its destination fork runs at the latest Linea block and, with no
 # LINEA_RPC_URL CI secret, on the public Linea RPC. The Ethereum<->Base CCIP suites (pinned blocks) cover CI.
-FLARE_FORK_TESTS := FirelightHooksE2E|FirelightOracleFork|FlareWrappedNativeHookE2E|FlareRFLRHooksE2E|FlareClaimRFLRV2E2E|AlgebraIntegralFlareE2E|SpectraMetaVaultOracleFlare|ERC20YieldSourceOracleBSCFork|BinanceHookE2E|BinanceHookTxCapResetE2E|HyperCorePerpPositionOracleFork|HyperCorePerpPositionOracleLiveFork|GyldBondKatanaFork|GyldRfqStrategyKatanaFork|SushiSwapKatanaFork|SushiSwapKatanaDestinationFork|SushiSwapKatanaRelayE2E|EverlongKatanaFork|EverlongKatanaRelayE2E|EverlongKatanaChainsE2E|CCIPSmartAccountEthToLineaFork
+FLARE_FORK_TESTS := FirelightHooksE2E|FirelightOracleFork|FlareWrappedNativeHookE2E|FlareRFLRHooksE2E|FlareClaimRFLRV2E2E|AlgebraIntegralFlareE2E|SpectraMetaVaultOracleFlare|ERC20YieldSourceOracleBSCFork|BinanceHookE2E|BinanceHookTxCapResetE2E|HyperCorePerpPositionOracleFork|HyperCorePerpPositionOracleLiveFork|HyperCoreOrderHooksFork|GyldBondKatanaFork|GyldRfqStrategyKatanaFork|SushiSwapKatanaFork|SushiSwapKatanaDestinationFork|SushiSwapKatanaRelayE2E|EverlongKatanaFork|EverlongKatanaRelayE2E|EverlongKatanaChainsE2E|CCIPSmartAccountEthToLineaFork
 
 ftest-ci :; forge test -vvv --jobs 10 --compute-units-per-second 150 --no-match-contract "$(FLARE_FORK_TESTS)"
 
