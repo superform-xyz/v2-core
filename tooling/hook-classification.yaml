@@ -726,6 +726,14 @@ hooks:
     actionTypes: [{intent: transfer, stage: instant}]
     legSizing: []  # sizeless — wei is a HyperCore-unit uint64, S2 decode-only (not bundler-resizable)
 
+  HyperCorePlaceLimitOrderHook:
+    actionTypes: [{intent: swap, stage: instant}]
+    legSizing: []  # sizeless — sz is a HyperCore-unit uint64 bounded by the leaf (not bundler-resizable)
+
+  HyperCoreCancelOrderByCloidHook:
+    actionTypes: [{intent: config, stage: instant}]
+    legSizing: []  # sizeless — cancel op
+
   # ============================================================
   # CONFIG (18 hooks) — all instant
   # ============================================================
