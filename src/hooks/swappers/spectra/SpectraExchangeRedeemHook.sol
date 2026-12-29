@@ -8,6 +8,7 @@ import { Execution } from "modulekit/accounts/erc7579/lib/ExecutionLib.sol";
 
 // Superform
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import { HookSubTypes } from "../../../libraries/HookSubTypes.sol";
 import { HookDataDecoder } from "../../../libraries/HookDataDecoder.sol";
 import { SwapCalldataLayout } from "../../../libraries/SwapCalldataLayout.sol";
@@ -37,6 +38,7 @@ import { SpectraCommands } from "../../../vendor/spectra/SpectraCommands.sol";
 /// @notice         bytes     payload          = BytesLib.slice(data, 221, payload_paramLength);
 contract SpectraExchangeRedeemHook is
     BaseHook,
+    SuperVaultSupplyPin,
     ISuperHookSwap,
     ISuperHookContextAware,
     ISuperHookInflowOutflow,
@@ -242,10 +244,12 @@ contract SpectraExchangeRedeemHook is
                             INTERNAL METHODS
     //////////////////////////////////////////////////////////////*/
     function _preExecute(address, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         _setOutAmount(_getBalance(data, account), account);
     }
 
     function _postExecute(address, address account, bytes calldata data) internal override {
+        _requireVaultSupplyUnchanged(account);
         _setOutAmount(_getBalance(data, account) - getOutAmount(account), account);
         // asset is at inputToken position (offset 52)
         _setOutToken(BytesLib.toAddress(data, SwapCalldataLayout.INPUT_TOKEN_OFFSET), account);

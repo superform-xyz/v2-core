@@ -9,6 +9,7 @@ import { BytesLib } from "../../../vendor/BytesLib.sol";
 
 // Superform imports
 import { BaseHook } from "../../BaseHook.sol";
+import { SuperVaultSupplyPin } from "../SuperVaultSupplyPin.sol";
 import {
     ISuperHook,
     ISuperHookResult,
@@ -47,7 +48,14 @@ import { TickMath } from "v4-core/libraries/TickMath.sol";
 /// @notice         bool      usePrevHookAmount = _decodeBool(data, 188);
 /// @notice         uint256   payload_paramLength = BytesLib.toUint256(data, 189);
 /// @notice         bytes     payload          = BytesLib.slice(data, 221, payload_paramLength);
-contract SwapUniswapV4Hook is BaseHook, ISuperHookSwap, IUnlockCallback, ISuperHookInflowOutflow, ISuperHookOutflow {
+contract SwapUniswapV4Hook is
+    BaseHook,
+    SuperVaultSupplyPin,
+    ISuperHookSwap,
+    IUnlockCallback,
+    ISuperHookInflowOutflow,
+    ISuperHookOutflow
+{
     using PoolIdLibrary for PoolKey;
     using CurrencyLibrary for Currency;
     using BalanceDeltaLibrary for BalanceDelta;
@@ -232,6 +240,7 @@ contract SwapUniswapV4Hook is BaseHook, ISuperHookSwap, IUnlockCallback, ISuperH
 
     /// @inheritdoc BaseHook
     function _preExecute(address prevHook, address account, bytes calldata data) internal override {
+        _pinVaultSupply(account);
         // Store relevant context for postExecute
         (asset,) = _getTransferParams(prevHook, account, data);
 
@@ -266,6 +275,10 @@ contract SwapUniswapV4Hook is BaseHook, ISuperHookSwap, IUnlockCallback, ISuperH
 
         // Execute unlock - the callback will come to this hook since we're msg.sender
         bytes memory unlockResult = POOL_MANAGER.unlock(unlockData);
+
+        // SUP-21772: the swap runs inside `unlock` above, so the pin taken in `_preExecute` is checked here,
+        // before the measured delta is trusted
+        _requireVaultSupplyUnchanged(account);
 
         // Clear transient storage
         _clearUnlockData();
