@@ -1063,25 +1063,27 @@ contract AaveV4ReserveRegistryInvariantsTest is Test {
     ///      On the live MAG7 spoke seven markets share one USDC debt leg, so the shared-leg case this checks
     ///      is the production shape, not a corner case.
     function invariant_14_marketRefsEqualsTheClaimCount() public view {
-        uint256 keyCount = handler.allKeysLength();
+        // Read each live market's two legs once. Reading them again for every leg made this check very slow.
         uint256 marketCount = handler.allMarketKeysLength();
+        address[] memory supplyLegs = new address[](marketCount);
+        address[] memory debtLegs = new address[](marketCount);
+        uint256 liveCount;
+        for (uint256 j; j < marketCount; ++j) {
+            address marketKey = handler.allMarketKeys(j);
+            if (!registry.isMarketRegistered(marketKey)) continue;
+            (address spoke, uint256 supplyId, uint256 borrowId,,) = registry.getMarketInfo(marketKey);
+            supplyLegs[liveCount] = registry.computeReserveKey(spoke, supplyId);
+            debtLegs[liveCount] = registry.computeDebtKey(spoke, borrowId);
+            ++liveCount;
+        }
 
+        uint256 keyCount = handler.allKeysLength();
         for (uint256 i; i < keyCount; ++i) {
             address leg = handler.allKeys(i);
             uint256 expected;
-
-            for (uint256 j; j < marketCount; ++j) {
-                address marketKey = handler.allMarketKeys(j);
-                if (!registry.isMarketRegistered(marketKey)) continue;
-                (address spoke, uint256 supplyId, uint256 borrowId,,) = registry.getMarketInfo(marketKey);
-                if (
-                    leg == registry.computeReserveKey(spoke, supplyId)
-                        || leg == registry.computeDebtKey(spoke, borrowId)
-                ) {
-                    ++expected;
-                }
+            for (uint256 j; j < liveCount; ++j) {
+                if (leg == supplyLegs[j] || leg == debtLegs[j]) ++expected;
             }
-
             assertEq(registry.marketRefs(leg), expected, "INV-14: marketRefs must equal the live claim count");
         }
     }
