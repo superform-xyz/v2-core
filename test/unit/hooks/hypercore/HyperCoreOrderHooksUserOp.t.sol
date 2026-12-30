@@ -20,7 +20,7 @@ import { Helpers } from "../../../utils/Helpers.sol";
 ///      cooldown are enforced on the real execution path (each hook is built after the previous one executed);
 ///      and a rejected order rolls the whole user op back, so nothing reaches CoreWriter.
 /// @dev The hedge lifecycle is simulated by moving the mocked position between user ops, the way HyperCore would
-///      after processing an order. Market: BTC, perp 0, szDecimals 5, oracle 804121 (= $80,412.1).
+///      after processing an order. Market: BTC, perp 0, szDecimals 5, oracle 804120 (= $80,412.0).
 contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
     using ModuleKitHelpers for *;
 
@@ -35,7 +35,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
     uint128 private constant NS = uint128(0x5355504552) << 88; // "SUPER" cloid namespace
     uint64 private constant BUDGET = 1_000_000_000; // 10 BTC per window
     uint32 private constant BTC = 0;
-    uint64 private constant ORACLE_E8 = 8_041_210_000_000;
+    uint64 private constant ORACLE_E8 = 8_041_200_000_000;
     uint64 private constant CAP = 5_000_000; // 0.05 BTC
     uint64 private constant CLIP = 2_000_000; // 0.02 BTC
     uint16 private constant BAND = 50;
@@ -47,6 +47,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
     MockCoreWriter private writer;
     HyperCorePlaceLimitOrderHook private place;
     HyperCoreCancelOrderByCloidHook private cancel;
+    uint128 private cloidNonce;
 
     function setUp() public {
         vm.warp(1_800_000_000);
@@ -68,7 +69,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
             coin: "BTC", marginTableId: 56, szDecimals: 5, maxLeverage: 40, onlyIsolated: false
         });
         vm.mockCall(PERP_ASSET_INFO, abi.encode(BTC), abi.encode(info));
-        vm.mockCall(ORACLE_PX, abi.encode(BTC), abi.encode(uint64(804_121)));
+        vm.mockCall(ORACLE_PX, abi.encode(BTC), abi.encode(uint64(804_120)));
         _setPosition(0);
     }
 
@@ -84,7 +85,8 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
     }
 
     /// @dev Opening leg of the short hedge: sell, not reduce-only, IOC, at the oracle price.
-    function _openData(uint64 sz) private pure returns (bytes memory) {
+    /// @dev Each call takes the next cloid, so the first open of a test carries `NS | 1`.
+    function _openData(uint64 sz) private returns (bytes memory) {
         return abi.encodePacked(
             abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, IOC, CAP),
             CLIP,
@@ -92,7 +94,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
             BAND,
             ORACLE_E8,
             sz,
-            uint128(0)
+            NS | ++cloidNonce
         );
     }
 
@@ -110,7 +112,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
     }
 
     /// @dev Immediate reduce-only close under a leaf with its own turnover budget.
-    function _closeBudgetData(uint64 sz, uint64 budget) private pure returns (bytes memory) {
+    function _closeBudgetData(uint64 sz, uint64 budget) private returns (bytes memory) {
         return abi.encodePacked(
             abi.encodePacked(bytes32(0), bytes20(0), BTC, true, true, IOC, uint64(0)),
             CLIP,
@@ -118,7 +120,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
             BAND,
             ORACLE_E8,
             sz,
-            uint128(0)
+            NS | ++cloidNonce
         );
     }
 
@@ -179,8 +181,8 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
 
         assertEq(writer.count(), 1);
         assertEq(writer.lastSender(), instance.account, "the HyperCore actor is the smart account, not the executor");
-        assertEq(writer.actionAt(0), _order(false, 1_000_000, false, IOC, 0));
-        assertEq(place.lastIncreaseAt(instance.account, BTC), block.timestamp);
+        assertEq(writer.actionAt(0), _order(false, 1_000_000, false, IOC, NS | 1));
+        assertEq(place.lastExposureAt(instance.account, BTC), block.timestamp);
     }
 
     /// @dev Both opens would fit the cap on their own. The second is built after the first executed, so it sees
@@ -198,7 +200,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
         _assertOpReverted();
 
         assertEq(writer.count(), 0, "the first order must have been rolled back with the op");
-        assertEq(place.lastIncreaseAt(instance.account, BTC), 0, "and so must the cooldown it started");
+        assertEq(place.lastExposureAt(instance.account, BTC), 0, "and so must the cooldown it started");
     }
 
     /// @dev The full low-turnover lifecycle: build the hedge to the cap over several windows, get refused at
@@ -234,7 +236,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
         // 4. At the cap, the smallest further open is refused, however long ago the last order was.
         vm.warp(block.timestamp + PENDING);
         _expectOpRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
-        _one(address(place), _openData(1000));
+        _one(address(place), _openData(13_000));
         _assertOpReverted();
         assertEq(writer.count(), 3);
 
@@ -245,28 +247,62 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
         bytes[] memory data = new bytes[](2);
         data[0] = _closeData(2_000_000, NS | 42);
         data[1] = _cancelData(NS | 42);
-        uint256 cooldownBefore = place.lastIncreaseAt(instance.account, BTC);
+        uint256 cooldownBefore = place.lastExposureAt(instance.account, BTC);
         _run(hooks, data);
 
         assertEq(writer.count(), 5);
         assertEq(writer.lastSender(), instance.account);
         assertEq(writer.actionAt(3), _order(true, 2_000_000, true, GTC, NS | 42));
         assertEq(writer.actionAt(4), abi.encodePacked(bytes1(0x01), bytes3(uint24(11)), abi.encode(BTC, NS | 42)));
-        assertEq(place.lastIncreaseAt(instance.account, BTC), cooldownBefore, "a reduce-only order starts no cooldown");
+        assertEq(place.lastExposureAt(instance.account, BTC), cooldownBefore, "a reduce-only order starts no cooldown");
 
         // 6. Two reduce-only closes back to back: no cooldown between them.
         _one(address(place), _closeData(2_000_000, NS | 43));
         _one(address(place), _closeData(2_000_000, NS | 44));
         assertEq(writer.count(), 7);
 
-        // 7. Closes are bounded by the turnover budget instead: with the 0.11 traded so far, a leaf that
-        //    allows 0.12 per window takes 0.01 more and then nothing until the window ends.
-        _one(address(place), _closeBudgetData(1_000_000, 12_000_000));
+        // 7. Closes are bounded by their own turnover budget instead: with 0.06 closed so far, a leaf that
+        //    allows 0.07 per window takes 0.01 more and then nothing until the window ends.
+        _one(address(place), _closeBudgetData(1_000_000, 7_000_000));
         assertEq(writer.count(), 8);
         _expectOpRevert(HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
-        _one(address(place), _closeBudgetData(1000, 12_000_000));
+        _one(address(place), _closeBudgetData(1000, 7_000_000));
         _assertOpReverted();
         assertEq(writer.count(), 8);
+    }
+
+    /// @dev Regression, same-op path: short at the cap, a reduce-only buy for the whole position and an
+    ///      exposure buy of twice the cap in ONE user operation. The position read cannot see the
+    ///      first order, so the second gets no headroom from the short and the whole op reverts.
+    function test_E2E_ReduceOnlyThenExposureBuy_SameOp_CannotDoubleTheCap() public {
+        _setPosition(-5000);
+        address[] memory hooks = new address[](2);
+        hooks[0] = address(place);
+        hooks[1] = address(place);
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encodePacked(
+            abi.encodePacked(bytes32(0), bytes20(0), BTC, true, true, IOC, uint64(0)),
+            CAP,
+            BUDGET,
+            BAND,
+            ORACLE_E8,
+            CAP,
+            NS | 101
+        );
+        data[1] = abi.encodePacked(
+            abi.encodePacked(bytes32(0), bytes20(0), BTC, true, false, IOC, CAP),
+            2 * CAP,
+            BUDGET,
+            BAND,
+            ORACLE_E8,
+            2 * CAP,
+            NS | 102
+        );
+
+        _expectOpRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        _run(hooks, data);
+        _assertOpReverted();
+        assertEq(writer.count(), 0);
     }
 
     /// @dev A buy that is not reduce-only would flip the hedge long. It needs its own leaf (direction is
@@ -280,7 +316,7 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
             BAND,
             ORACLE_E8,
             uint64(2_000_000),
-            uint128(0)
+            NS | 103
         );
         _expectOpRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
         _one(address(place), buy);
@@ -288,7 +324,34 @@ contract HyperCoreOrderHooksUserOpTest is Helpers, RhinestoneModuleKit {
         assertEq(writer.count(), 0);
     }
 
-    /// @dev An exposure-increasing order that could rest never leaves the account.
+    /// @dev One cloid twice in ONE user operation: the second order is built after the first executed, so the
+    ///      whole op reverts and the cloid stays free.
+    function test_E2E_SameCloidTwice_SameOp_WholeOpReverts() public {
+        _setPosition(-5000);
+        address[] memory hooks = new address[](2);
+        hooks[0] = address(place);
+        hooks[1] = address(place);
+        bytes[] memory data = new bytes[](2);
+        data[0] = _closeData(1_000_000, NS | 42);
+        data[1] = _closeData(1_000_000, NS | 42);
+
+        _expectOpRevert(HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        _run(hooks, data);
+        _assertOpReverted();
+        assertEq(writer.count(), 0);
+        assertFalse(place.cloidUsed(instance.account, NS | 42));
+
+        // Sent once it goes through, and cannot be replayed in a later op.
+        _one(address(place), _closeData(1_000_000, NS | 42));
+        assertEq(writer.count(), 1);
+        assertTrue(place.cloidUsed(instance.account, NS | 42));
+        _expectOpRevert(HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        _one(address(place), _closeData(1_000_000, NS | 42));
+        _assertOpReverted();
+        assertEq(writer.count(), 1);
+    }
+
+    /// @dev An exposure order that could rest never leaves the account.
     function test_E2E_RestingOpen_Rejected() public {
         bytes memory restingOpen = abi.encodePacked(
             abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, GTC, CAP),

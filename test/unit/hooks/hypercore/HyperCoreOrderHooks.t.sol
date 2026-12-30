@@ -38,8 +38,8 @@ contract HyperCoreOrderHooksTest is Helpers {
     uint128 internal constant NS = uint128(0x5355504552) << 88;
     uint64 internal constant BUDGET = 1_000_000_000; // 10 BTC per window
     uint32 internal constant BTC = 0;
-    uint64 internal constant ORACLE_RAW = 804_121;
-    uint256 internal constant ORACLE_E8 = 8_041_210_000_000;
+    uint64 internal constant ORACLE_RAW = 804_120;
+    uint256 internal constant ORACLE_E8 = 8_041_200_000_000;
     uint64 internal constant LOT = 1e3;
     uint256 internal constant TICK = 1e7;
 
@@ -53,6 +53,9 @@ contract HyperCoreOrderHooksTest is Helpers {
 
     HyperCorePlaceLimitOrderHook internal place;
     HyperCoreCancelOrderByCloidHook internal cancel;
+
+    /// @dev Starts above the cloids the tests set by hand.
+    uint128 internal _cloidNonce = 1000;
 
     struct Order {
         uint32 asset;
@@ -105,7 +108,7 @@ contract HyperCoreOrderHooksTest is Helpers {
             maxDeviationBps: BAND,
             limitPx: uint64(ORACLE_E8),
             sz: 1_000_000,
-            cloid: 0
+            cloid: NS | 1
         });
     }
 
@@ -164,24 +167,28 @@ contract HyperCoreOrderHooksTest is Helpers {
     }
 
     /// @dev Runs the stateful half of an execution as the account, in a fresh execution context.
+    /// @dev A cloid is single-use, so `o` gets a fresh one before the call and another after it: whatever the
+    ///      test does with `o` next is not refused for its cloid.
     function _preExecute(Order memory o) internal {
+        o.cloid = NS | ++_cloidNonce;
         place.setExecutionContext(address(this));
         place.preExecute(address(0), address(this), _data(o));
+        o.cloid = NS | ++_cloidNonce;
     }
 
     /*//////////////////////////////////////////////////////////////
                          FIXTURES (FROM THE DOCS TABLE)
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Sell 0.01 BTC at 80,412.1, IOC, not reduce-only, no cloid.
+    /// @dev Sell 0.01 BTC at 80,412, IOC, not reduce-only, cloid 1 in the family namespace.
     function test_Fixture_LimitOrder_FromDocsTable_Unconfirmed() public view {
         bytes memory expected = hex"01000001" hex"0000000000000000000000000000000000000000000000000000000000000000"
             hex"0000000000000000000000000000000000000000000000000000000000000000"
-            hex"000000000000000000000000000000000000000000000000000007503d773280"
+            hex"000000000000000000000000000000000000000000000000000007503cde9c00"
             hex"00000000000000000000000000000000000000000000000000000000000f4240"
             hex"0000000000000000000000000000000000000000000000000000000000000000"
             hex"0000000000000000000000000000000000000000000000000000000000000003"
-            hex"0000000000000000000000000000000000000000000000000000000000000000";
+            hex"0000000000000000000000000000000053555045520000000000000000000001";
         bytes memory p = _build(_open());
         assertEq(p, expected);
         assertEq(p.length, 228);
@@ -236,7 +243,7 @@ contract HyperCoreOrderHooksTest is Helpers {
         }
         assertEq(writer.lastSender(), address(this));
         assertEq(writer.lastData(), _expected(o));
-        assertEq(hook.lastIncreaseAt(address(this), BTC), block.timestamp);
+        assertEq(hook.lastExposureAt(address(this), BTC), block.timestamp);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -337,7 +344,7 @@ contract HyperCoreOrderHooksTest is Helpers {
     //////////////////////////////////////////////////////////////*/
 
     /// @dev An order that can increase exposure may never rest.
-    function test_Place_Increase_OnlyIocAccepted() public {
+    function test_Place_Exposure_OnlyIocAccepted() public {
         Order memory o = _open();
         o.cloid = NS | 9;
         for (uint8 tif; tif < 6; ++tif) {
@@ -356,16 +363,17 @@ contract HyperCoreOrderHooksTest is Helpers {
         }
     }
 
-    /// @dev A resting order must be cancellable by cloid; an IOC one needs none.
-    function test_Place_RestingOrder_RequiresCloid() public {
+    /// @dev Every order needs a cloid, resting or not, reduce-only or not.
+    function test_Place_EveryOrder_RequiresCloid() public {
         Order memory o = _close();
         o.cloid = 0;
-        o.tif = GTC;
-        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_NOT_VALID.selector);
-        o.tif = ALO;
-        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_NOT_VALID.selector);
-        o.tif = IOC;
-        assertEq(_build(o), _expected(o));
+        for (uint8 tif = ALO; tif <= IOC; ++tif) {
+            o.tif = tif;
+            _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.CLOID_NOT_VALID.selector);
+        }
+        o = _open();
+        o.cloid = 0;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.CLOID_NOT_VALID.selector);
     }
 
     function test_Place_ReduceOnly_RevertWhen_CapIsNonZero() public {
@@ -384,43 +392,50 @@ contract HyperCoreOrderHooksTest is Helpers {
                                 PRICE BAND
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Floor is oracle * 0.995 = 8_001_003_950_000; BTC prices move in ticks of 1e7 at the 1e8 scale.
+    /// @dev Floor is oracle * 0.995 = 8_000_994_000_000; BTC prices move in ticks of 1e7 at the 1e8 scale.
     function test_Place_Sell_PriceBand_Boundary() public {
         Order memory o = _open();
-        o.limitPx = 8_001_010_000_000; // first tick at or above the floor
+        o.limitPx = 8_001_000_000_000; // first tick at or above the floor
         assertEq(_build(o), _expected(o));
-        o.limitPx = 8_001_000_000_000; // one tick lower
+        o.limitPx = 8_000_990_000_000; // one tick lower
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
         // The passive side is unbounded: asking for more only makes a sell less likely to fill.
-        o.limitPx = uint64((type(uint64).max / TICK) * TICK);
+        o.limitPx = uint64((type(uint64).max / 1e8) * 1e8);
         assertEq(_build(o), _expected(o));
     }
 
-    /// @dev Ceiling is oracle * 1.005 = 8_081_416_050_000.
+    /// @dev Ceiling is oracle * 1.005 = 8_081_406_000_000.
     function test_Place_Buy_PriceBand_Boundary_AppliesToReduceOnly() public {
         Order memory o = _close();
-        o.limitPx = 8_081_410_000_000; // last tick at or below the ceiling
+        o.limitPx = 8_081_400_000_000; // last tick at or below the ceiling
         assertEq(_build(o), _expected(o));
-        o.limitPx = 8_081_420_000_000; // one tick higher
+        o.limitPx = 8_081_410_000_000; // one tick higher
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
         o.limitPx = uint64(TICK);
         assertEq(_build(o), _expected(o));
     }
 
     /// @dev The two combinations the short-hedge leaves do not use: the band is keyed on the side alone.
-    function test_Place_PriceBand_ReduceOnlySell_And_IncreasingBuy() public {
+    function test_Place_PriceBand_ReduceOnlySell_And_ExposureBuy() public {
         Order memory sellClose = _close();
         sellClose.isBuy = false;
-        sellClose.limitPx = 8_001_010_000_000;
-        assertEq(_build(sellClose), _expected(sellClose));
         sellClose.limitPx = 8_001_000_000_000;
+        assertEq(_build(sellClose), _expected(sellClose));
+        sellClose.limitPx = 8_000_990_000_000;
         _expectBuildRevert(sellClose, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
 
         Order memory buyOpen = _open();
         buyOpen.isBuy = true;
-        buyOpen.limitPx = 8_081_410_000_000;
+        buyOpen.limitPx = 8_081_400_000_000;
         assertEq(_build(buyOpen), _expected(buyOpen));
-        buyOpen.limitPx = 8_081_420_000_000;
+        buyOpen.limitPx = 8_081_410_000_000;
+        _expectBuildRevert(buyOpen, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
+
+        // Exactly on the ceiling is accepted: with no band, a buy at the oracle price itself.
+        buyOpen.maxDeviationBps = 0;
+        buyOpen.limitPx = uint64(ORACLE_E8);
+        assertEq(_build(buyOpen), _expected(buyOpen));
+        buyOpen.limitPx = uint64(ORACLE_E8) + 1e8;
         _expectBuildRevert(buyOpen, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
     }
 
@@ -431,7 +446,41 @@ contract HyperCoreOrderHooksTest is Helpers {
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_NOT_TICK_MULTIPLE.selector);
         o.limitPx = uint64(ORACLE_E8) + uint64(TICK) / 2;
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_NOT_TICK_MULTIPLE.selector);
-        o.limitPx = uint64(ORACLE_E8) + uint64(TICK);
+    }
+
+    /// @dev HyperCore accepts at most five significant figures unless the price is an integer.
+    function test_Place_RevertWhen_PriceHasMoreThanFiveSignificantFigures() public {
+        Order memory o = _open();
+        o.limitPx = uint64(ORACLE_E8) + uint64(TICK); // 80,412.1: on tick, six figures
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_TOO_PRECISE.selector);
+        o.limitPx = uint64(ORACLE_E8) + 1e8; // 80,413: integer
+        assertEq(_build(o), _expected(o));
+
+        // An integer price may carry any number of figures.
+        _mockMarket(4, 5, 1_234_560); // $123,456.0
+        _mockPosition(address(this), 4, 0);
+        o = _open();
+        o.asset = 4;
+        o.limitPx = 123_456e8;
+        assertEq(_build(o), _expected(o));
+        o.limitPx = 123_456e8 + uint64(TICK);
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_TOO_PRECISE.selector);
+
+        // Below $1 the leading zeros do not count: 0.012345 has five figures, 0.123456 has six.
+        _mockMarket(5, 0, 12_345);
+        _mockPosition(address(this), 5, 0);
+        o = _open();
+        o.asset = 5;
+        o.maxPositionSz = 10_000e8;
+        o.maxOrderSz = 10_000e8;
+        o.maxWindowSz = 10_000e8;
+        o.sz = 10_000e8; // $123 at 0.012345
+        o.limitPx = 1_234_500;
+        assertEq(_build(o), _expected(o));
+        _mockMarket(5, 0, 123_456);
+        o.limitPx = 12_345_600;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_TOO_PRECISE.selector);
+        o.limitPx = 12_346_000;
         assertEq(_build(o), _expected(o));
     }
 
@@ -441,7 +490,7 @@ contract HyperCoreOrderHooksTest is Helpers {
         _mockPosition(address(this), 1, 0);
         Order memory o = _open();
         o.asset = 1;
-        o.sz = 10_000;
+        o.sz = 1_000_000; // 0.01 ETH, $25
         o.limitPx = uint64(2500e8 * 9950 / 10_000);
         assertEq(_build(o), _expected(o));
         o.limitPx -= 1_000_000;
@@ -449,10 +498,10 @@ contract HyperCoreOrderHooksTest is Helpers {
 
         // Lot: 5_000 is a BTC lot multiple but half an ETH lot.
         o.limitPx = 2500e8;
-        o.sz = 5000;
+        o.sz = 1_005_000;
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.SIZE_NOT_LOT_MULTIPLE.selector);
         // Tick: 1e5 is below the ETH tick of 1e6.
-        o.sz = 10_000;
+        o.sz = 1_000_000;
         o.limitPx = 2500e8 + 100_000;
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_NOT_TICK_MULTIPLE.selector);
 
@@ -473,31 +522,34 @@ contract HyperCoreOrderHooksTest is Helpers {
         _mockPosition(address(this), 2, 0);
         Order memory o = _open();
         o.asset = 2;
-        o.maxPositionSz = 10e8;
-        o.maxOrderSz = 10e8;
-        o.sz = 1e8;
+        o.maxPositionSz = 100e8;
+        o.maxOrderSz = 100e8;
+        o.maxWindowSz = 100e8;
+        o.sz = 10e8; // $15
         o.limitPx = 150_000_000;
         assertEq(_build(o), _expected(o));
-        o.sz = 1e8 + 1e7;
+        o.sz = 10e8 + 1e7;
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.SIZE_NOT_LOT_MULTIPLE.selector);
 
         _mockMarket(3, 6, 7); // $7 with 0 price decimals
         _mockPosition(address(this), 3, 0);
         o = _open();
         o.asset = 3;
-        o.sz = 100;
+        o.maxPositionSz = 10e8;
+        o.maxOrderSz = 10e8;
+        o.sz = 2e8; // $14
         o.limitPx = 7e8;
         assertEq(_build(o), _expected(o));
-        o.sz = 150;
+        o.sz = 2e8 + 50;
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.SIZE_NOT_LOT_MULTIPLE.selector);
     }
 
-    /// @dev Ticks are bounded to twice the oracle so both sides of the ceiling are actually sampled.
+    /// @dev Whole-dollar prices bounded to twice the oracle, so both sides of the ceiling are actually sampled.
     function testFuzz_Place_Buy_NeverAcceptedAboveBand(uint64 ticks, uint16 bps) public {
         bps = uint16(bound(bps, 0, 9999));
         Order memory o = _close();
         o.maxDeviationBps = bps;
-        o.limitPx = uint64(bound(ticks, 1, 2 * ORACLE_E8 / TICK) * TICK);
+        o.limitPx = uint64(bound(ticks, 1, 2 * ORACLE_E8 / 1e8) * 1e8);
         if (uint256(o.limitPx) * 10_000 > ORACLE_E8 * (10_000 + bps)) {
             _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
         } else {
@@ -509,7 +561,8 @@ contract HyperCoreOrderHooksTest is Helpers {
         bps = uint16(bound(bps, 0, 9999));
         Order memory o = _open();
         o.maxDeviationBps = bps;
-        o.limitPx = uint64(bound(ticks, 1, 2 * ORACLE_E8 / TICK) * TICK);
+        // From $1,000 up, so the 0.01 BTC order is always worth the $10 minimum.
+        o.limitPx = uint64(bound(ticks, 1000, 2 * ORACLE_E8 / 1e8) * 1e8);
         if (uint256(o.limitPx) * 10_000 < ORACLE_E8 * (10_000 - bps)) {
             _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
         } else {
@@ -581,8 +634,8 @@ contract HyperCoreOrderHooksTest is Helpers {
         assertEq(_build(o), _expected(o));
     }
 
-    function testFuzz_Place_Increase_NeverPassesBeyondCap(int32 startLots, uint16 orderLots, bool isBuy) public {
-        orderLots = uint16(bound(orderLots, 1, CLIP / LOT));
+    function testFuzz_Place_Exposure_NeverPassesBeyondCap(int32 startLots, uint16 orderLots, bool isBuy) public {
+        orderLots = uint16(bound(orderLots, 13, CLIP / LOT)); // 13 lots is the smallest order worth $10
         startLots = int32(bound(startLots, -8000, 8000)); // cap is 5000 lots: both outcomes are sampled
         _mockPosition(address(this), BTC, startLots);
         Order memory o = _open();
@@ -599,11 +652,11 @@ contract HyperCoreOrderHooksTest is Helpers {
                                  COOLDOWN
     //////////////////////////////////////////////////////////////*/
 
-    function test_Cooldown_BlocksASecondIncreaseUntilElapsed() public {
+    function test_Cooldown_BlocksASecondExposureOrderUntilElapsed() public {
         Order memory o = _open();
         _build(o);
         _preExecute(o);
-        assertEq(place.lastIncreaseAt(address(this), BTC), block.timestamp);
+        assertEq(place.lastExposureAt(address(this), BTC), block.timestamp);
 
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.COOLDOWN_ACTIVE.selector);
         place.setExecutionContext(address(this));
@@ -639,7 +692,7 @@ contract HyperCoreOrderHooksTest is Helpers {
         other.asset = 1;
         _build(other);
         _preExecute(other);
-        assertEq(place.lastIncreaseAt(address(this), 1), block.timestamp);
+        assertEq(place.lastExposureAt(address(this), 1), block.timestamp);
         // Market 1 is now blocked by its OWN order, and stays blocked after BTC's window would have ended.
         _expectBuildRevert(other, HyperCorePlaceLimitOrderHook.COOLDOWN_ACTIVE.selector);
         vm.warp(block.timestamp + COOLDOWN);
@@ -665,33 +718,91 @@ contract HyperCoreOrderHooksTest is Helpers {
         place.preExecute(address(0), address(this), abi.encodePacked(_data(_open()), bytes1(0)));
     }
 
-    /// @dev A non-reduce-only order in the reducing direction may cross zero; it is judged on the position it
-    ///      leaves and still starts the cooldown.
-    function test_Place_Increase_CrossingZero_CappedAndRateLimited() public {
+    /// @dev A non-reduce-only order in the reducing direction may cross zero, but a position on the other
+    ///      side gives it no headroom: its size alone must fit the cap. It still starts the cooldown.
+    function test_Place_Exposure_CrossingZero_NoHeadroomFromOppositePosition() public {
         _mockPosition(address(this), BTC, 1000); // long 0.01
         Order memory o = _open(); // sell
         o.sz = CLIP; // leaves 0.01 short
         assertEq(_build(o), _expected(o));
         _preExecute(o);
-        assertEq(place.lastIncreaseAt(address(this), BTC), block.timestamp);
+        assertEq(place.lastExposureAt(address(this), BTC), block.timestamp);
 
         vm.warp(block.timestamp + PENDING);
         _mockPosition(address(this), BTC, 4000); // long 0.04
         o.maxOrderSz = 10_000_000;
-        o.sz = 9_000_000; // would leave exactly 0.05 short
+        o.sz = CAP; // would leave 0.01 short; the size equals the cap
         assertEq(_build(o), _expected(o));
-        o.sz = 9_000_000 + LOT;
+        o.sz = CAP + LOT; // would leave only 0.01001 short, but exceeds the cap if the long is already gone
         _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+    }
+
+    /// @dev Regression: short at the cap, a reduce-only buy for the whole position is in flight (untracked),
+    ///      then an exposure buy of twice the cap. Read position is still -cap, so the projected
+    ///      position is +cap; filled in sequence the account would end at twice the cap.
+    function test_Place_Exposure_InFlightReduceOnly_CannotDoubleTheCap_ShortToLong() public {
+        _mockPosition(address(this), BTC, -5000);
+        Order memory close = _close();
+        close.maxOrderSz = CAP;
+        close.sz = CAP;
+        close.tif = IOC;
+        _build(close);
+        _preExecute(close);
+
+        Order memory buy = _open();
+        buy.isBuy = true;
+        buy.maxOrderSz = 2 * CAP;
+        buy.sz = 2 * CAP;
+        _expectBuildRevert(buy, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        buy.sz = CAP + LOT;
+        _expectBuildRevert(buy, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        buy.sz = CAP; // worst case +cap
+        assertEq(_build(buy), _expected(buy));
+    }
+
+    function test_Place_Exposure_InFlightReduceOnly_CannotDoubleTheCap_LongToShort() public {
+        _mockPosition(address(this), BTC, 5000);
+        Order memory close = _close();
+        close.isBuy = false;
+        close.maxOrderSz = CAP;
+        close.sz = CAP;
+        close.tif = IOC;
+        _build(close);
+        _preExecute(close);
+
+        Order memory sell = _open();
+        sell.maxOrderSz = 2 * CAP;
+        sell.sz = 2 * CAP;
+        _expectBuildRevert(sell, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        sell.sz = CAP + LOT;
+        _expectBuildRevert(sell, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        sell.sz = CAP;
+        assertEq(_build(sell), _expected(sell));
+    }
+
+    /// @dev Pending same-side orders stack on top of the no-headroom rule.
+    function test_Place_Exposure_OppositePosition_PendingStillCounts() public {
+        _mockPosition(address(this), BTC, -5000);
+        Order memory buy = _open();
+        buy.isBuy = true;
+        buy.sz = CLIP;
+        _preExecute(buy);
+        vm.warp(block.timestamp + COOLDOWN);
+        buy.maxOrderSz = CAP;
+        buy.sz = CAP - CLIP;
+        assertEq(_build(buy), _expected(buy));
+        buy.sz = CAP - CLIP + LOT;
+        _expectBuildRevert(buy, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
     }
 
     function test_Cooldown_ReduceOnly_NeitherReadsNorWrites() public {
         _preExecute(_open());
         Order memory c = _close();
         assertEq(_build(c), _expected(c));
-        uint256 before = place.lastIncreaseAt(address(this), BTC);
+        uint256 before = place.lastExposureAt(address(this), BTC);
         vm.warp(block.timestamp + 5);
         _preExecute(c);
-        assertEq(place.lastIncreaseAt(address(this), BTC), before);
+        assertEq(place.lastExposureAt(address(this), BTC), before);
     }
 
     function test_PreExecute_RevertWhen_CallerIsNotTheAccount() public {
@@ -719,11 +830,11 @@ contract HyperCoreOrderHooksTest is Helpers {
         new HyperCorePlaceLimitOrderHook(CORE_WRITER, 60, 60, 30 days + 1);
 
         HyperCorePlaceLimitOrderHook low = new HyperCorePlaceLimitOrderHook(CORE_WRITER, 10, 10, 1 hours);
-        assertEq(low.INCREASE_COOLDOWN(), 10);
+        assertEq(low.EXPOSURE_COOLDOWN(), 10);
         assertEq(low.PENDING_WINDOW(), 10);
         assertEq(low.TURNOVER_WINDOW(), 1 hours);
         HyperCorePlaceLimitOrderHook high = new HyperCorePlaceLimitOrderHook(CORE_WRITER, 7 days, 7 days, 30 days);
-        assertEq(high.INCREASE_COOLDOWN(), 7 days);
+        assertEq(high.EXPOSURE_COOLDOWN(), 7 days);
         assertEq(high.PENDING_WINDOW(), 7 days);
         assertEq(high.TURNOVER_WINDOW(), 30 days);
 
@@ -813,7 +924,7 @@ contract HyperCoreOrderHooksTest is Helpers {
         o.cloid = NS | 0xabcdef;
         bytes memory expected = hex"01000001" hex"0000000000000000000000000000000000000000000000000000000000000007"
             hex"0000000000000000000000000000000000000000000000000000000000000001"
-            hex"000000000000000000000000000000000000000000000000000007503d773280"
+            hex"000000000000000000000000000000000000000000000000000007503cde9c00"
             hex"00000000000000000000000000000000000000000000000000000000001e8480"
             hex"0000000000000000000000000000000000000000000000000000000000000001"
             hex"0000000000000000000000000000000000000000000000000000000000000002"
@@ -939,8 +1050,8 @@ contract HyperCoreOrderHooksTest is Helpers {
         assertEq(_build(o), _expected(o));
     }
 
-    /// @dev Every order, closes included, draws on one budget per account and market and window.
-    function test_Turnover_BudgetCoversOpensAndCloses_RefillsPerWindow() public {
+    /// @dev Reduce-only orders and the others keep separate books, each refilled per window.
+    function test_Turnover_SeparateBooks_RefillPerWindow() public {
         Order memory open = _open();
         open.maxWindowSz = 3_000_000;
         open.sz = CLIP;
@@ -952,24 +1063,70 @@ contract HyperCoreOrderHooksTest is Helpers {
         _preExecute(open);
         _build(close);
         _preExecute(close);
-        assertEq(place.orderState(address(this), BTC).windowUsedSz, 3_000_000);
-        assertEq(place.orderState(address(this), BTC).windowStart, block.timestamp);
+        assertEq(place.orderState(address(this), BTC).exposureUsedSz, CLIP);
+        assertEq(place.orderState(address(this), BTC).reduceUsedSz, 1_000_000);
+        assertEq(place.orderState(address(this), BTC).exposureWindowStart, block.timestamp);
+        assertEq(place.orderState(address(this), BTC).reduceWindowStart, block.timestamp);
 
+        // The close book has 0.02 left although open and close together already traded 0.03.
+        close.sz = CLIP;
+        _build(close);
+        _preExecute(close);
         close.sz = LOT;
         _expectBuildRevert(close, HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
         place.setExecutionContext(address(this));
         vm.expectRevert(HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
         place.preExecute(address(0), address(this), _data(close));
 
-        vm.warp(block.timestamp + WINDOW - 1);
+        // The open book: 0.01 left, then nothing.
+        vm.warp(block.timestamp + PENDING);
+        open.sz = 1_000_000 + LOT;
+        _expectBuildRevert(open, HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
+        open.sz = 1_000_000;
+        _build(open);
+        _preExecute(open);
+        assertEq(place.orderState(address(this), BTC).exposureUsedSz, 3_000_000);
+        assertEq(place.orderState(address(this), BTC).exposureWindowStart, block.timestamp - PENDING);
+
+        vm.warp(block.timestamp + WINDOW - PENDING - 1);
         _expectBuildRevert(close, HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
         vm.warp(block.timestamp + 1);
         close.sz = 3_000_000;
         close.maxOrderSz = 3_000_000;
         assertEq(_build(close), _expected(close));
         _preExecute(close);
-        assertEq(place.orderState(address(this), BTC).windowUsedSz, 3_000_000);
-        assertEq(place.orderState(address(this), BTC).windowStart, block.timestamp);
+        assertEq(place.orderState(address(this), BTC).reduceUsedSz, 3_000_000);
+        assertEq(place.orderState(address(this), BTC).reduceWindowStart, block.timestamp);
+    }
+
+    /// @dev The trading budget is spent and so is the ordinary close leaf's. A pre-authorised emergency
+    ///      leaf (reduce-only, immediate, large budget, wide band) still exits; it cannot add exposure.
+    function test_Turnover_EmergencyExitLeaf_WorksWithOrdinaryBudgetsExhausted() public {
+        _mockPosition(address(this), BTC, -5000);
+        Order memory open = _open();
+        open.maxWindowSz = CLIP;
+        open.sz = CLIP;
+        _preExecute(open);
+        Order memory close = _close();
+        close.maxWindowSz = CLIP;
+        close.sz = CLIP;
+        _preExecute(close);
+        _expectBuildRevert(close, HyperCorePlaceLimitOrderHook.TURNOVER_EXCEEDED.selector);
+
+        Order memory exit = _close();
+        exit.tif = IOC;
+        exit.maxOrderSz = CAP;
+        exit.maxWindowSz = type(uint64).max;
+        exit.maxDeviationBps = 2000;
+        exit.sz = CAP;
+        exit.limitPx = 96_000e8; // 19% through the oracle: far outside the ordinary 0.5% band
+        assertEq(_build(exit), _expected(exit));
+        _preExecute(exit);
+        // The emergency leaf's bytes cannot carry a position cap, so they cannot be reused to open.
+        exit.reduceOnly = false;
+        exit.maxPositionSz = 0;
+        vm.warp(block.timestamp + COOLDOWN);
+        _expectBuildRevert(exit, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
     }
 
     function test_Turnover_IsPerAccountAndPerMarket() public {
@@ -1022,10 +1179,275 @@ contract HyperCoreOrderHooksTest is Helpers {
         o.cloid = NS | ((uint128(1) << 88) - 1);
         assertEq(_build(o), _expected(o));
         _payloadOf(cancel.build(address(0), address(this), _cancelData(BTC, NS)));
-        // An IOC order may still go without a cloid.
-        o.tif = IOC;
-        o.cloid = 0;
+    }
+
+    /// @dev A cloid is single-use per account, across markets and order kinds; other accounts are unaffected.
+    function test_Cloid_SingleUsePerAccount() public {
+        Order memory o = _close();
+        o.cloid = NS | 500;
+        assertFalse(place.cloidUsed(address(this), NS | 500));
+        place.setExecutionContext(address(this));
+        place.preExecute(address(0), address(this), _data(o));
+        assertTrue(place.cloidUsed(address(this), NS | 500));
+
+        // Replaying the same bytes fails in `build` and in `preExecute`.
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        place.setExecutionContext(address(this));
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        place.preExecute(address(0), address(this), _data(o));
+
+        // Same cloid on another kind of order and on another market.
+        Order memory open = _open();
+        open.cloid = NS | 500;
+        _expectBuildRevert(open, HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        _mockMarket(1, 5, ORACLE_RAW);
+        o.asset = 1;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+
+        // The next id is free, and another account can use the first one.
+        o.asset = BTC;
+        o.cloid = NS | 501;
         assertEq(_build(o), _expected(o));
+        o.cloid = NS | 500;
+        address other = address(0xBEEF);
+        assertFalse(place.cloidUsed(other, NS | 500));
+        assertEq(_payloadOf(place.build(address(0), other, _data(o))), _expected(o));
+    }
+
+    /// @dev Two orders built before either executes both pass `build`; the duplicate cloid fails in `preExecute`
+    ///      before anything else is booked.
+    function test_Cloid_DuplicateBuiltTwice_SecondFailsInPreExecute() public {
+        Order memory o = _close();
+        o.cloid = NS | 600;
+        _build(o);
+        _build(o);
+        place.setExecutionContext(address(this));
+        place.preExecute(address(0), address(this), _data(o));
+        uint256 usedBefore = place.orderState(address(this), BTC).reduceUsedSz;
+        place.setExecutionContext(address(this));
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        place.preExecute(address(0), address(this), _data(o));
+        assertEq(place.orderState(address(this), BTC).reduceUsedSz, usedBefore);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                             MINIMUM ORDER VALUE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev $10 at the limit price. At 80,412 that is 0.00013 BTC (13 lots, $10.45); 12 lots is $9.65.
+    function test_MinValue_Boundary_OnlyForOrdersThatAreNotReduceOnly() public {
+        assertEq(place.MIN_ORDER_VALUE(), 10e16);
+        Order memory o = _open();
+        o.sz = 13 * LOT;
+        assertEq(_build(o), _expected(o));
+        o.sz = 12 * LOT;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+
+        // A buy is valued at its limit. Exactly $10: 0.0001 at 100,000 (inside a wide band).
+        o = _open();
+        o.isBuy = true;
+        o.maxDeviationBps = 5000;
+        o.sz = 10 * LOT;
+        o.limitPx = 100_000e8;
+        assertEq(_build(o), _expected(o));
+        o.limitPx = 99_999e8;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+
+        // A reduce-only order is never refused for its value: an exit of one lot still goes out.
+        Order memory close = _close();
+        close.sz = LOT;
+        assertEq(_build(close), _expected(close));
+        close.isBuy = false;
+        close.tif = IOC;
+        assertEq(_build(close), _expected(close));
+    }
+
+    /// @dev A sell may be priced any distance above the market, so a high limit must not lift a dust order over
+    ///      the floor: it is valued at the oracle price at most, and at its own limit when that is lower.
+    function test_MinValue_Sell_PassiveLimitDoesNotLiftDustOverTheFloor() public {
+        Order memory o = _open();
+        o.sz = LOT; // $0.80 at the oracle
+        o.limitPx = 1_300_000e8; // $13 at the limit
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+        o.sz = 12 * LOT;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+        o.sz = 13 * LOT;
+        assertEq(_build(o), _expected(o));
+
+        // Below the oracle the limit is the value: 0.000125 BTC is $10.05 at the oracle, $9.99 at 79,900.
+        _mockMarket(BTC, 6, ORACLE_RAW / 10);
+        o.maxDeviationBps = 5000;
+        o.sz = 12_500;
+        o.limitPx = uint64(ORACLE_E8);
+        assertEq(_build(o), _expected(o));
+        o.limitPx = 79_900e8;
+        _expectBuildRevert(o, HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                         PENDING, PER SIDE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Orders on the other side do not keep a side's pending size alive: it lapses one pending window
+    ///      after the last order on ITS side.
+    function test_Pending_OtherSideOrders_DoNotKeepItAlive() public {
+        Order memory sell = _open();
+        sell.sz = CLIP;
+        _preExecute(sell);
+        uint256 sellAt = block.timestamp;
+
+        Order memory buy = _open();
+        buy.isBuy = true;
+        buy.sz = 13 * LOT;
+        vm.warp(sellAt + PENDING - 1);
+        _preExecute(buy);
+
+        // Once the buy's cooldown has passed, the sell side's window (which ended at sellAt + PENDING) has
+        // lapsed even though an order was placed inside it: the whole cap is available to a sell again.
+        vm.warp(sellAt + PENDING + COOLDOWN - 1);
+        sell.maxOrderSz = CAP;
+        sell.sz = CAP;
+        assertEq(_build(sell), _expected(sell));
+        // The buy is still pending on its own side.
+        buy.maxOrderSz = CAP;
+        buy.sz = CAP - 13 * LOT + LOT;
+        _expectBuildRevert(buy, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        buy.sz = CAP - 13 * LOT;
+        assertEq(_build(buy), _expected(buy));
+
+        _preExecute(sell);
+        HyperCorePlaceLimitOrderHook.OrderState memory st = place.orderState(address(this), BTC);
+        assertEq(st.pendingSellSz, CAP, "the lapsed 0.02 is gone");
+        assertEq(st.pendingBuySz, 13 * LOT);
+        assertEq(st.lastSellAt, block.timestamp);
+        assertEq(st.lastBuyAt, sellAt + PENDING - 1);
+    }
+
+    /// @dev Same-side orders spaced closer than the pending window keep the whole run counted.
+    function test_Pending_SameSideOrders_KeepItAlive() public {
+        Order memory sell = _open();
+        sell.sz = CLIP;
+        _preExecute(sell);
+        sell.sz = 13 * LOT;
+        for (uint256 i; i < 3; ++i) {
+            vm.warp(block.timestamp + PENDING - 1);
+            _preExecute(sell);
+        }
+        assertEq(place.orderState(address(this), BTC).pendingSellSz, CLIP + 39 * LOT);
+        vm.warp(block.timestamp + PENDING - 1);
+        sell.maxOrderSz = CAP;
+        sell.sz = CAP - CLIP - 39 * LOT + LOT;
+        _expectBuildRevert(sell, HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        vm.warp(block.timestamp + 1);
+        assertEq(_build(sell), _expected(sell));
+    }
+
+    /// @dev The pending sums are uint80. `build` stops an order long before they could fill, so the state is
+    ///      seeded directly: a booking that would overflow reverts instead of wrapping to a small number.
+    function test_Pending_BookingThatWouldOverflow_Reverts() public {
+        // `_orderState` is slot 1. First word: lastExposureAt | pendingBuySz << 48 | pendingSellSz << 128 |
+        // lastBuyAt << 208. Second word starts with lastSellAt.
+        bytes32 slot = keccak256(abi.encode(uint256(BTC), keccak256(abi.encode(address(this), uint256(1)))));
+        uint256 full = type(uint80).max;
+
+        vm.store(address(place), slot, bytes32(full << 128));
+        vm.store(address(place), bytes32(uint256(slot) + 1), bytes32(block.timestamp));
+        HyperCorePlaceLimitOrderHook.OrderState memory st = place.orderState(address(this), BTC);
+        assertEq(st.pendingSellSz, full);
+        assertEq(st.lastSellAt, block.timestamp);
+        assertEq(st.lastExposureAt, 0);
+
+        Order memory sell = _open();
+        sell.sz = 1;
+        place.setExecutionContext(address(this));
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        place.preExecute(address(0), address(this), _data(sell));
+
+        vm.store(address(place), slot, bytes32(full << 48 | block.timestamp << 208));
+        vm.store(address(place), bytes32(uint256(slot) + 1), bytes32(0));
+        st = place.orderState(address(this), BTC);
+        assertEq(st.pendingBuySz, full);
+        assertEq(st.lastBuyAt, block.timestamp);
+
+        Order memory buy = _open();
+        buy.isBuy = true;
+        buy.sz = 1;
+        place.setExecutionContext(address(this));
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
+        place.preExecute(address(0), address(this), _data(buy));
+
+        // The other side still books: a sell against the full buy sum.
+        sell.cloid = NS | 2;
+        place.setExecutionContext(address(this));
+        place.preExecute(address(0), address(this), _data(sell));
+        assertEq(place.orderState(address(this), BTC).pendingSellSz, 1);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    CAP UNDER DELAYED PROCESSING (MODEL)
+    //////////////////////////////////////////////////////////////*/
+
+    struct Queued {
+        uint256 placedAt;
+        bool isBuy;
+        bool reduceOnly;
+        int256 lots;
+    }
+
+    Queued[] internal _queue;
+    int256 internal _modelPos; // in lots; one lot is one `szi` unit at szDecimals 5
+
+    /// @dev Fills (wholly, partly or not at all) every queued order at least `minAge` old, oldest first, the way
+    ///      HyperCore would: a reduce-only order never grows or flips the position.
+    function _process(uint256 minAge, uint256 rnd) internal {
+        uint256 kept;
+        for (uint256 i; i < _queue.length; ++i) {
+            Queued memory q = _queue[i];
+            if (block.timestamp - q.placedAt < minAge) {
+                _queue[kept++] = q;
+                continue;
+            }
+            rnd = uint256(keccak256(abi.encode(rnd, i)));
+            int256 fill = rnd % 8 == 0 ? int256(0) : rnd % 8 == 1 ? q.lots / 2 : q.lots;
+            if (q.reduceOnly) {
+                int256 room = q.isBuy ? -_modelPos : _modelPos;
+                if (room < 0) room = 0;
+                if (fill > room) fill = room;
+            }
+            _modelPos += q.isBuy ? fill : -fill;
+            int256 magnitude = _modelPos < 0 ? -_modelPos : _modelPos;
+            assertLe(magnitude, int256(uint256(CAP / LOT)), "position beyond the cap");
+        }
+        while (_queue.length > kept) _queue.pop();
+    }
+
+    /// @dev Random orders on both sides, reduce-only or not, with random waits and fills. HyperCore processes
+    ///      each order some time within the pending window; the position must never leave the cap.
+    function testFuzz_CapHolds_UnderDelayedProcessing(uint256 seed) public {
+        uint256 accepted;
+        for (uint256 step; step < 60; ++step) {
+            uint256 rnd = uint256(keccak256(abi.encode(seed, step)));
+            vm.warp(block.timestamp + rnd % 130);
+            // Anything as old as the pending window has been processed; younger orders may have been.
+            _process(PENDING, rnd >> 8);
+            if ((rnd >> 16) % 2 == 0) _process((rnd >> 24) % PENDING, rnd >> 40);
+            _mockPosition(address(this), BTC, int64(_modelPos));
+
+            Order memory o = (rnd >> 56) % 3 == 0 ? _close() : _open();
+            o.tif = IOC;
+            o.isBuy = (rnd >> 64) % 2 == 0;
+            // Up to twice the cap, so a buy against a short (and the reverse) is sampled too.
+            o.maxOrderSz = 2 * CAP;
+            o.sz = uint64(500 + (rnd >> 72) % 9501) * LOT;
+            try place.build(address(0), address(this), _data(o)) returns (Execution[] memory) {
+                _preExecute(o);
+                _queue.push(Queued(block.timestamp, o.isBuy, o.reduceOnly, int256(uint256(o.sz / LOT))));
+                ++accepted;
+            } catch { }
+        }
+        vm.warp(block.timestamp + PENDING);
+        _process(0, seed);
+        assertGt(accepted, 0);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1064,7 +1486,7 @@ contract HyperCoreOrderHooksTest is Helpers {
         assertEq(uint256(place.hookType()), uint256(ISuperHook.HookType.NONACCOUNTING));
         assertEq(place.SUB_TYPE(), HookSubTypes.HYPERCORE);
         assertEq(cancel.SUB_TYPE(), HookSubTypes.HYPERCORE);
-        assertEq(place.INCREASE_COOLDOWN(), COOLDOWN);
+        assertEq(place.EXPOSURE_COOLDOWN(), COOLDOWN);
         assertEq(place.CORE_WRITER(), CORE_WRITER);
 
         assertTrue(place.supportsInterface(type(ISuperHookInflowOutflow).interfaceId));

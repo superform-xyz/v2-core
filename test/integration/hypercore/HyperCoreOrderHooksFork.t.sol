@@ -44,6 +44,8 @@ contract HyperCoreOrderHooksFork is Helpers {
     uint8 internal szDecimals;
     uint64 internal lot;
     uint64 internal oracleE8;
+    /// @dev The live oracle rounded down to a whole dollar: valid under the five-significant-figure rule.
+    uint64 internal px;
 
     function setUp() public {
         vm.selectFork(vm.createFork(envOr("HYPEREVM_RPC_URL", "https://rpc.hyperliquid.xyz/evm")));
@@ -56,6 +58,7 @@ contract HyperCoreOrderHooksFork is Helpers {
         szDecimals = HyperCoreReadLib.perpAssetInfo(BTC).szDecimals;
         lot = uint64(10 ** (8 - szDecimals));
         oracleE8 = uint64(uint256(HyperCoreReadLib.oraclePx(BTC)) * 10 ** (2 + szDecimals));
+        px = oracleE8 / 1e8 * 1e8;
         assertEq(HyperCoreReadLib.position(account, BTC).szi, 0, "the test account must be flat");
     }
 
@@ -63,15 +66,16 @@ contract HyperCoreOrderHooksFork is Helpers {
                                  HELPERS
     //////////////////////////////////////////////////////////////*/
 
+    /// @dev Sizes are in units of 100 lots (0.001 BTC), comfortably above the $10 minimum order value.
     function _open(uint64 limitPx, uint64 sz) internal view returns (bytes memory) {
         return abi.encodePacked(
-            abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, IOC, uint64(50 * lot)),
-            uint64(20 * lot),
+            abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, IOC, uint64(5000 * lot)),
+            uint64(2000 * lot),
             BUDGET,
             BAND,
             limitPx,
             sz,
-            uint128(0)
+            NS | 9
         );
     }
 
@@ -116,8 +120,8 @@ contract HyperCoreOrderHooksFork is Helpers {
     /// @dev An order priced at the live oracle passes every check and the deployed CoreWriter logs the exact
     ///      payload for the account; the cooldown starts.
     function test_Fork_OpenAtLiveOracle_RealCoreWriterEchoesPayload() public {
-        uint64 sz = 10 * lot;
-        Execution[] memory executions = place.build(address(0), account, _open(oracleE8, sz));
+        uint64 sz = 1000 * lot;
+        Execution[] memory executions = place.build(address(0), account, _open(px, sz));
 
         vm.recordLogs();
         _executeAs(account, executions);
@@ -125,29 +129,28 @@ contract HyperCoreOrderHooksFork is Helpers {
         bytes memory payload = _rawActionPayload(vm.getRecordedLogs(), account);
         assertEq(
             payload,
-            abi.encodePacked(
-                bytes1(0x01), bytes3(uint24(1)), abi.encode(BTC, false, oracleE8, sz, false, IOC, uint128(0))
-            ),
+            abi.encodePacked(bytes1(0x01), bytes3(uint24(1)), abi.encode(BTC, false, px, sz, false, IOC, NS | 9)),
             "real CoreWriter must log the hook payload byte-for-byte"
         );
         assertEq(payload.length, 228);
-        assertEq(place.lastIncreaseAt(account, BTC), block.timestamp);
+        assertEq(place.lastExposureAt(account, BTC), block.timestamp);
 
-        vm.expectRevert(HyperCorePlaceLimitOrderHook.COOLDOWN_ACTIVE.selector);
-        place.build(address(0), account, _open(oracleE8, sz));
+        assertTrue(place.cloidUsed(account, NS | 9));
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.CLOID_ALREADY_USED.selector);
+        place.build(address(0), account, _open(px, sz));
     }
 
     /// @dev The band is measured against the LIVE oracle: 10% through it is refused on either side.
     function test_Fork_PriceBand_AgainstLiveOracle() public {
         vm.expectRevert(HyperCorePlaceLimitOrderHook.PRICE_OUT_OF_BAND.selector);
-        place.build(address(0), account, _open(oracleE8 * 90 / 100, lot));
+        place.build(address(0), account, _open(px * 90 / 100 / 1e8 * 1e8, 100 * lot));
 
         bytes memory buy = abi.encodePacked(
             abi.encodePacked(bytes32(0), bytes20(0), BTC, true, true, GTC, uint64(0)),
             uint64(20 * lot),
             BUDGET,
             BAND,
-            oracleE8 * 110 / 100,
+            px * 110 / 100 / 1e8 * 1e8,
             lot,
             NS | 1
         );
@@ -157,19 +160,23 @@ contract HyperCoreOrderHooksFork is Helpers {
 
     /// @dev Lot size and cap use the live szDecimals: one lot passes, half a lot does not, cap + 1 lot does not.
     function test_Fork_LotAndCap_AgainstLiveMarket() public {
-        place.build(address(0), account, _open(oracleE8, lot));
+        place.build(address(0), account, _open(px, 100 * lot));
 
         vm.expectRevert(HyperCorePlaceLimitOrderHook.SIZE_NOT_LOT_MULTIPLE.selector);
-        place.build(address(0), account, _open(oracleE8, lot / 2));
+        place.build(address(0), account, _open(px, 100 * lot + lot / 2));
+
+        // The live price puts one lot far below the $10 minimum order value.
+        vm.expectRevert(HyperCorePlaceLimitOrderHook.ORDER_VALUE_TOO_SMALL.selector);
+        place.build(address(0), account, _open(px, lot));
 
         bytes memory overCap = abi.encodePacked(
-            abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, IOC, uint64(5 * lot)),
-            uint64(20 * lot),
+            abi.encodePacked(bytes32(0), bytes20(0), BTC, false, false, IOC, uint64(500 * lot)),
+            uint64(2000 * lot),
             BUDGET,
             BAND,
-            oracleE8,
-            uint64(6 * lot),
-            uint128(0)
+            px,
+            uint64(600 * lot),
+            NS | 10
         );
         vm.expectRevert(HyperCorePlaceLimitOrderHook.POSITION_CAP_EXCEEDED.selector);
         place.build(address(0), account, overCap);
@@ -178,13 +185,13 @@ contract HyperCoreOrderHooksFork is Helpers {
     /// @dev A perp index HyperCore does not know fails the live read instead of producing an order.
     function test_Fork_UnknownPerp_Reverts() public {
         bytes memory data = abi.encodePacked(
-            abi.encodePacked(bytes32(0), bytes20(0), uint32(9999), false, false, IOC, uint64(50 * lot)),
-            uint64(20 * lot),
+            abi.encodePacked(bytes32(0), bytes20(0), uint32(9999), false, false, IOC, uint64(5000 * lot)),
+            uint64(2000 * lot),
             BUDGET,
             BAND,
-            oracleE8,
-            lot,
-            uint128(0)
+            px,
+            100 * lot,
+            NS | 11
         );
         vm.expectRevert(abi.encodeWithSelector(HyperCoreReadLib.PRECOMPILE_CALL_FAILED.selector, address(0x80a)));
         place.build(address(0), account, data);
@@ -197,7 +204,7 @@ contract HyperCoreOrderHooksFork is Helpers {
             uint64(20 * lot),
             BUDGET,
             BAND,
-            oracleE8,
+            px,
             lot,
             NS | 77
         );
@@ -205,9 +212,9 @@ contract HyperCoreOrderHooksFork is Helpers {
         _executeAs(account, place.build(address(0), account, close));
         assertEq(
             _rawActionPayload(vm.getRecordedLogs(), account),
-            abi.encodePacked(bytes1(0x01), bytes3(uint24(1)), abi.encode(BTC, true, oracleE8, lot, true, GTC, NS | 77))
+            abi.encodePacked(bytes1(0x01), bytes3(uint24(1)), abi.encode(BTC, true, px, lot, true, GTC, NS | 77))
         );
-        assertEq(place.lastIncreaseAt(account, BTC), 0, "a reduce-only order starts no cooldown");
+        assertEq(place.lastExposureAt(account, BTC), 0, "a reduce-only order starts no cooldown");
 
         bytes memory cancelData = abi.encodePacked(bytes32(0), bytes20(0), BTC, NS | 77);
         vm.recordLogs();
