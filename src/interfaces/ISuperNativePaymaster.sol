@@ -53,6 +53,9 @@ interface ISuperNativePaymaster {
     /// @notice Thrown when the deposits array exceeds the maximum allowed length
     error TOO_MANY_DEPOSITS();
 
+    /// @notice The caller's refund allocation does not match the operations, gas advance or quoted gas cost.
+    error INVALID_GAS_CONTRIBUTION();
+
     /*//////////////////////////////////////////////////////////////
                                  EVENTS
     //////////////////////////////////////////////////////////////*/
@@ -85,16 +88,32 @@ interface ISuperNativePaymaster {
                                  EXTERNAL METHODS
     //////////////////////////////////////////////////////////////*/
     /// @notice Handle a batch of user operations
-    /// @dev Forwards the operations to the EntryPoint contract with funding
+    /// @dev No user cashback. Use handleOpsWithRefunds for operations with verified user gas payments.
     ///      Sends the paymaster's balance to the EntryPoint to cover operation costs
     ///      Called by a bundler or gateway contract to process operations
     /// @param ops Array of packed user operations to execute
     function handleOps(PackedUserOperation[] calldata ops) external payable;
 
+    /// @notice Execute a funded batch with optional messaging deposits and caller-authorized gas refunds.
+    /// @dev The funding caller must verify actual payments before authorizing cashback. Successful operations
+    ///      receive their paid fraction of the gas refund, rounded down. The caller recovers the remainder.
+    /// @param ops Operations to execute, in the same order as userPaidGasWei.
+    /// @param userPaidGasWei User contribution to each operation's maximum gas cost in native wei, zero if sponsored.
+    /// @param deposits Optional messaging deposits, excluded from the gas advance.
+    /// @param sponsorship NativeFeeSponsorship address, ignored when deposits is empty.
+    function handleOpsWithRefunds(
+        PackedUserOperation[] calldata ops,
+        uint256[] calldata userPaidGasWei,
+        NativeFeeDeposit[] calldata deposits,
+        address sponsorship
+    )
+        external
+        payable;
+
     /// @notice Deposit native ETH for messaging fees and execute UserOps atomically
     /// @dev Splits msg.value into native deposits (for sponsorship) and remainder (for gas).
     ///      The deposits array is independent of ops — one entry per unique account needing sponsorship.
-    ///      The paymaster deposits as itself (paymaster = sponsor in NativeFeeSponsorship).
+    ///      The caller is the sponsor of record. Use handleOpsWithRefunds to authorize user gas cashback.
     ///      WARNING: If deposits and UserOp execution happen in separate transactions (non-atomic path),
     ///      a race condition exists where the sponsor can reclaim before the account withdraws.
     ///      Always prefer this atomic function over direct depositForAccount calls.

@@ -174,8 +174,7 @@ contract SuperNativePaymasterTest is Helpers {
     ///      reverted, so the whole batch unwound and the token transfer is gone with it. A refund would hand out
     ///      bundler value for an operation that paid nothing.
     function test_PostOp_FeeFirstThenRevert_NoRefund() public {
-        bytes memory context =
-            abi.encode(sender, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, uint256(25_000));
+        bytes memory context = _paidContext(sender, 25_000, maxGasLimit * maxFeePerGas);
         uint256 actualGasCost = maxGasLimit * maxFeePerGas / 4; // deep underspend: a large refund would be due
         mockEntryPoint.depositTo{ value: 10 ether }(address(paymaster));
 
@@ -201,20 +200,14 @@ contract SuperNativePaymasterTest is Helpers {
         // op A reverts: nothing paid out.
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(
-            IPaymaster.PostOpMode.opReverted,
-            abi.encode(senderA, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, uint256(0)),
-            actualGasCost,
-            0
+            IPaymaster.PostOpMode.opReverted, _paidContext(senderA, 0, maxGasLimit * maxFeePerGas), actualGasCost, 0
         );
         assertEq(mockEntryPoint.withdrawAmount(), 0, "failed op in the batch must not be refunded");
 
         // op B succeeds: refunded as usual, and it is B that receives it.
         vm.prank(address(mockEntryPoint));
         paymaster.postOp(
-            IPaymaster.PostOpMode.opSucceeded,
-            abi.encode(senderB, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, uint256(0)),
-            actualGasCost,
-            0
+            IPaymaster.PostOpMode.opSucceeded, _paidContext(senderB, 0, maxGasLimit * maxFeePerGas), actualGasCost, 0
         );
         assertEq(mockEntryPoint.withdrawAddress(), senderB);
         assertGt(mockEntryPoint.withdrawAmount(), 0, "successful op in the batch must still be refunded");
@@ -225,8 +218,7 @@ contract SuperNativePaymasterTest is Helpers {
     function testFuzz_PostOp_RefundOnlyOnSuccess(uint8 modeSeed, uint96 gasCostSeed) public {
         IPaymaster.PostOpMode mode = IPaymaster.PostOpMode(modeSeed % 3);
         uint256 actualGasCost = uint256(gasCostSeed) % (maxGasLimit * maxFeePerGas);
-        bytes memory context =
-            abi.encode(sender, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, uint256(0));
+        bytes memory context = _paidContext(sender, 0, maxGasLimit * maxFeePerGas);
         mockEntryPoint.depositTo{ value: 10 ether }(address(paymaster));
 
         vm.prank(address(mockEntryPoint));
@@ -242,7 +234,29 @@ contract SuperNativePaymasterTest is Helpers {
         }
     }
 
-    /// @dev The ticket's reproduction context, verbatim from the on-chain callback.
+    function _paidContext(address user, uint256 postOpGas, uint256 paid) private view returns (bytes memory) {
+        return abi.encode(user, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, postOpGas, paid);
+    }
+
+    function testFuzz_PostOp_ProportionalRefund(uint96 payment, uint96 available, uint96 gasCost) public {
+        uint256 quoted = maxGasLimit * maxFeePerGas;
+        uint256 paid = bound(payment, 0, quoted);
+        uint256 deposit = bound(available, 0, quoted);
+        uint256 cost = bound(gasCost, 0, quoted);
+        uint256 refund = paymaster.calculateRefund(maxGasLimit, maxFeePerGas, cost, nodeOperatorPremium);
+        uint256 expected = (refund < deposit ? refund : deposit) * paid / quoted;
+        mockEntryPoint.depositTo{ value: deposit }(address(paymaster));
+
+        vm.prank(address(mockEntryPoint));
+        paymaster.postOp(IPaymaster.PostOpMode.opSucceeded, _paidContext(sender, 0, paid), cost, 0);
+
+        assertEq(mockEntryPoint.withdrawAmount(), expected);
+        assertEq(paymaster.getDeposit(), deposit - expected);
+        assertLe(expected, paid);
+        if (expected == 0) assertEq(mockEntryPoint.withdrawAddress(), address(0));
+    }
+
+    /// @dev Replay the original callback parameters with the entire gas quote allocated to the user.
     function _productionIncidentContext() private pure returns (bytes memory context, uint256 actualGasCost) {
         context = abi.encode(
             0x16C17F3Bc224552eCBDb134c1D4760eD177075e9, // sender
@@ -250,7 +264,8 @@ contract SuperNativePaymasterTest is Helpers {
             uint256(11_000_000), // maxPriorityFeePerGas (inverted upstream — tracked in SUP-21682)
             uint256(637_219), // maxGasLimit
             uint256(10), // nodeOperatorPremium (bps)
-            uint256(25_000) // postOpGas
+            uint256(25_000), // postOpGas
+            uint256(637_219 * 1_000_000) // userPaidGasWei
         );
         actualGasCost = 275_020_000_000;
     }
@@ -265,8 +280,7 @@ contract SuperNativePaymasterTest is Helpers {
         vm.deal(address(paymaster), 2 ether);
         mockEntryPoint.depositTo{ value: 2 ether }(address(paymaster));
 
-        bytes memory context =
-            abi.encode(sender, maxFeePerGas, maxFeePerGas - 1, maxGasLimit, nodeOperatorPremium, uint256(0));
+        bytes memory context = _paidContext(sender, 0, maxGasLimit * maxFeePerGas);
         uint256 actualGasCost = maxGasLimit * maxFeePerGas / 2;
 
         vm.deal(address(mockEntryPoint), 10 ether);
@@ -395,10 +409,10 @@ contract SuperNativePaymasterTest is Helpers {
         op.initCode = "";
         op.callData = "";
         op.accountGasLimits = bytes32(abi.encodePacked(uint128(100_000), uint128(150_000))); // callGasLimit,
-        // verificationGasLimit
+            // verificationGasLimit
         op.preVerificationGas = 50_000;
         op.gasFees = bytes32(abi.encodePacked(uint128(maxFeePerGas), uint128(maxFeePerGas / 2))); // maxFeePerGas,
-        // maxPriorityFeePerGas
+            // maxPriorityFeePerGas
         op.paymasterAndData = abi.encodePacked(address(paymaster));
         op.signature = "";
 

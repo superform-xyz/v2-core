@@ -53,6 +53,7 @@ contract SuperNativePaymasterPostOpModeTest is Test {
     uint256 internal constant MAX_PRIORITY_FEE_PER_GAS = 1 gwei;
     /// @dev Deliberately generous so a refund is always owed on the success path.
     uint256 internal constant MAX_GAS_LIMIT = 5_000_000;
+    uint256 internal constant MAX_COST = MAX_GAS_LIMIT * MAX_FEE_PER_GAS;
 
     address internal bundler = address(0xB0);
 
@@ -90,15 +91,32 @@ contract SuperNativePaymasterPostOpModeTest is Test {
         });
     }
 
+    function _paid(uint256 amount) internal pure returns (uint256[] memory paid) {
+        paid = new uint256[](1);
+        paid[0] = amount;
+    }
+
+    function _fund(PackedUserOperation[] memory ops, uint256[] memory paid) internal {
+        vm.prank(bundler);
+        paymaster.handleOpsWithRefunds{ value: 1 ether }(
+            ops, paid, new ISuperNativePaymaster.NativeFeeDeposit[](0), address(0)
+        );
+    }
+
     /// @dev Runs one op through the real EntryPoint via the paymaster wrapper and reports what the account got.
-    function _run(bool revertDuringExecution) internal returns (uint256 accountGain, bool opSucceeded) {
+    function _run(
+        bool revertDuringExecution,
+        uint256 paid
+    )
+        internal
+        returns (uint256 accountGain, bool opSucceeded)
+    {
         account.setShouldRevert(revertDuringExecution);
         PackedUserOperation[] memory ops = _op(0);
 
         uint256 before = address(account).balance;
         vm.recordLogs();
-        vm.prank(bundler);
-        paymaster.handleOps{ value: 1 ether }(ops);
+        _fund(ops, _paid(paid));
         accountGain = address(account).balance - before;
 
         // UserOperationEvent(bytes32 userOpHash, address sender, address paymaster, uint256 nonce, bool success, ...)
@@ -117,10 +135,104 @@ contract SuperNativePaymasterPostOpModeTest is Test {
                                  TESTS
     //////////////////////////////////////////////////////////////*/
 
+    function test_FullySponsoredSuccess_ReturnsAdvanceToFunder() public {
+        uint256 before = bundler.balance;
+        (uint256 gain, bool success) = _run(false, 0);
+        assertTrue(success);
+        assertEq(gain, 0);
+        // The funder also receives the EntryPoint gas compensation. Foundry charges no outer transaction fee.
+        assertEq(bundler.balance, before);
+        assertEq(paymaster.getDeposit(), 0);
+    }
+
+    function test_PartialPayment_ReturnsOnlyUsersShare() public {
+        uint256 before = bundler.balance;
+        uint256 snapshot = vm.snapshotState();
+        (uint256 full, bool ok) = _run(false, MAX_COST);
+        assertTrue(ok);
+        assertGt(full, 0);
+        assertTrue(vm.revertToState(snapshot));
+        (uint256 gain, bool success) = _run(false, MAX_COST / 4);
+        assertTrue(success);
+        assertEq(gain, full / 4);
+        assertEq(bundler.balance + gain, before);
+        assertEq(paymaster.getDeposit(), 0);
+    }
+
+    function test_LegacyCalls_UserDataCannotAuthorizeCashback() public {
+        PackedUserOperation[] memory ops = _op(0);
+        ops[0].paymasterAndData = bytes.concat(ops[0].paymasterAndData, abi.encode(MAX_COST));
+        vm.prank(bundler);
+        paymaster.handleOps{ value: 1 ether }(ops);
+        assertEq(address(account).balance, 0);
+
+        ops[0].nonce = entryPoint.getNonce(address(account), 0);
+        vm.prank(bundler);
+        paymaster.sponsorNativeAndHandleOps{ value: 1 ether }(
+            ops, new ISuperNativePaymaster.NativeFeeDeposit[](0), address(1)
+        );
+        assertEq(address(account).balance, 0);
+        assertEq(entryPoint.getNonce(address(account), 0), 2);
+    }
+
+    function test_MixedBatch_IndependentContributionsForSameAccount() public {
+        PackedUserOperation[] memory ops = new PackedUserOperation[](2);
+        ops[0] = _op(0)[0];
+        ops[1] = _op(0)[0];
+        ops[1].nonce++;
+        uint256[] memory paid = new uint256[](2);
+        paid[0] = MAX_COST;
+        bytes32 hash = entryPoint.getUserOpHash(ops[0]);
+        _fund(ops, paid);
+        assertGt(address(account).balance, 0);
+        assertLt(address(account).balance, MAX_COST);
+        assertEq(entryPoint.getNonce(address(account), 0), 2);
+        // A second validation cannot reuse the same authorization in this transaction.
+        vm.prank(address(entryPoint));
+        (bytes memory context,) = paymaster.validatePaymasterUserOp(ops[0], hash, MAX_COST);
+        (,,,,,, uint256 reused) = abi.decode(context, (address, uint256, uint256, uint256, uint256, uint256, uint256));
+        assertEq(reused, 0);
+    }
+
+    function test_Refunds_RejectInvalidAllocations() public {
+        PackedUserOperation[] memory ops = _op(0);
+        vm.expectRevert(ISuperNativePaymaster.INVALID_GAS_CONTRIBUTION.selector);
+        _fund(ops, new uint256[](0));
+        vm.expectRevert(ISuperNativePaymaster.INVALID_GAS_CONTRIBUTION.selector);
+        _fund(ops, _paid(1 ether + 1));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IEntryPoint.FailedOpWithRevert.selector,
+                0,
+                "AA33 reverted",
+                abi.encodeWithSelector(ISuperNativePaymaster.INVALID_GAS_CONTRIBUTION.selector)
+            )
+        );
+        _fund(ops, _paid(MAX_COST + 1));
+        ops[0].paymasterAndData = abi.encodePacked(address(0xBAD));
+        vm.expectRevert(ISuperNativePaymaster.INVALID_GAS_CONTRIBUTION.selector);
+        _fund(ops, _paid(1));
+    }
+
+    function test_MessagingDeposits_ExcludedFromGasAdvance() public {
+        MockSponsorship sponsorship = new MockSponsorship();
+        ISuperNativePaymaster.NativeFeeDeposit[] memory deposits = new ISuperNativePaymaster.NativeFeeDeposit[](1);
+        deposits[0] = ISuperNativePaymaster.NativeFeeDeposit({ account: address(account), amount: 0.1 ether });
+        PackedUserOperation[] memory ops = _op(0);
+        vm.startPrank(bundler);
+        vm.expectRevert(ISuperNativePaymaster.INVALID_GAS_CONTRIBUTION.selector);
+        paymaster.handleOpsWithRefunds{ value: 0.1 ether }(ops, _paid(1), deposits, address(sponsorship));
+        paymaster.handleOpsWithRefunds{ value: 1 ether }(ops, _paid(MAX_COST), deposits, address(sponsorship));
+        vm.stopPrank();
+        assertGt(address(account).balance, 0);
+        assertEq(sponsorship.totalDeposited(), 0.1 ether);
+        assertEq(sponsorship.sponsorOf(address(account)), bundler);
+    }
+
     /// @dev THE REGRESSION. A userOp that passes validation and reverts in execution must receive NO native
     ///      refund, while the outer transaction still succeeds and the operation is recorded as failed.
     function test_RealEntryPoint_RevertedOp_ReceivesNoRefund() public {
-        (uint256 gain, bool success) = _run(true);
+        (uint256 gain, bool success) = _run(true, MAX_COST);
 
         assertFalse(success, "EntryPoint must record the operation as failed");
         assertEq(gain, 0, "a reverted operation must not be refunded");
@@ -128,7 +240,7 @@ contract SuperNativePaymasterPostOpModeTest is Test {
 
     /// @dev The success path is untouched: the same operation, not reverting, is still refunded.
     function test_RealEntryPoint_SucceededOp_StillRefunded() public {
-        (uint256 gain, bool success) = _run(false);
+        (uint256 gain, bool success) = _run(false, MAX_COST);
 
         assertTrue(success, "control: the operation must succeed");
         assertGt(gain, 0, "successful cashback must survive the guard");
@@ -137,8 +249,8 @@ contract SuperNativePaymasterPostOpModeTest is Test {
     /// @dev Both outcomes under one configured 25,000-gas postOp budget: neither path runs out of gas, and only
     ///      the successful one pays out. Pins the acceptance criterion about the production budget.
     function test_RealEntryPoint_PostOpBudget25k_BothPathsComplete() public {
-        (uint256 revertedGain, bool revertedSuccess) = _run(true);
-        (uint256 okGain, bool okSuccess) = _run(false);
+        (uint256 revertedGain, bool revertedSuccess) = _run(true, MAX_COST);
+        (uint256 okGain, bool okSuccess) = _run(false, MAX_COST);
 
         assertFalse(revertedSuccess);
         assertTrue(okSuccess, "postOp must not run out of gas within the 25k budget");
@@ -152,8 +264,7 @@ contract SuperNativePaymasterPostOpModeTest is Test {
         PackedUserOperation[] memory ops = _op(0);
 
         vm.recordLogs();
-        vm.prank(bundler);
-        paymaster.handleOps{ value: 1 ether }(ops);
+        _fund(ops, _paid(MAX_COST));
 
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bytes32 refundTopic = keccak256("SuperNativePaymasterRefund(address,uint256,uint256)");
@@ -188,8 +299,10 @@ contract SuperNativePaymasterPostOpModeTest is Test {
         uint256 badBefore = address(bad).balance;
         uint256 goodBefore = address(good).balance;
 
-        vm.prank(bundler);
-        paymaster.handleOps{ value: 2 ether }(ops);
+        uint256[] memory paid = new uint256[](2);
+        paid[0] = MAX_COST;
+        paid[1] = MAX_COST;
+        _fund(ops, paid);
 
         assertEq(address(bad).balance - badBefore, 0, "failed op in a mixed batch must not be refunded");
         assertGt(address(good).balance - goodBefore, 0, "successful op in a mixed batch must still be refunded");
