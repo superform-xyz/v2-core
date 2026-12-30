@@ -42,12 +42,21 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
     /// @dev Listed in one place so the reachable surface is auditable at a glance. A typed leaf per
     ///      action is deliberate — a generic (actionId, bytes) encoder would let any signed intent
     ///      perform any HyperCore action.
+    uint24 internal constant ACTION_LIMIT_ORDER = 1;
     uint24 internal constant ACTION_USD_CLASS_TRANSFER = 7;
     uint24 internal constant ACTION_ADD_API_WALLET = 9;
+    uint24 internal constant ACTION_CANCEL_ORDER_BY_CLOID = 11;
     uint24 internal constant ACTION_APPROVE_BUILDER_FEE = 12;
     uint24 internal constant ACTION_SEND_ASSET = 13;
     uint24 internal constant ACTION_BORROW_LEND_OPERATION = 15;
     uint24 internal constant ACTION_SET_ABSTRACTION = 16;
+
+    /// @notice Namespace for client order ids of orders placed through this hook family
+    /// @dev The top five bytes of the uint128 cloid, ASCII "SUPER". The place-order leaf only accepts a cloid
+    ///      inside it and the cancel leaf only cancels one inside it, so a manager cannot cancel an order that
+    ///      another operator placed under a cloid of its own.
+    uint128 internal constant CLOID_NAMESPACE = uint128(0x5355504552) << 88;
+    uint128 internal constant CLOID_NAMESPACE_MASK = uint128(0xFFFFFFFFFF) << 88;
 
     /*//////////////////////////////////////////////////////////////
                                  ERRORS
@@ -93,9 +102,9 @@ abstract contract BaseHyperCoreWriterHook is BaseHook, ISuperHookInflowOutflow {
     /// @dev DEFAULT: side-effect only — auto-forward the previous hook's outAmount and outToken. A
     ///      CoreWriter action produces nothing EVM-observable, so there is no delta to measure, and a leaf
     ///      that genuinely changes nothing about the value in flight is right to stay transparent.
-    /// @dev A LEAF THAT MOVES VALUE MUST OVERRIDE THIS WITH `TRANSFORM`, and the four that do
+    /// @dev A LEAF THAT MOVES VALUE MUST OVERRIDE THIS WITH `TRANSFORM`, and the five that do
     ///      (`HyperCoreSendAssetHook`, `HyperCoreUsdClassTransferHook`, `HyperCoreLendSupplyHook`,
-    ///      `HyperCoreLendWithdrawHook`) explain why at the override.
+    ///      `HyperCoreLendWithdrawHook`, `HyperCorePlaceLimitOrderHook`) explain why at the override.
     ///      `PASSTHROUGH` is a CLAIM — "the upstream amount still describes the value in flight" — and for
     ///      a hook that has just moved assets onto HyperCore that claim is false: the upstream figure
     ///      describes a balance the account no longer has. Forwarding it hands the next hook a stale number
