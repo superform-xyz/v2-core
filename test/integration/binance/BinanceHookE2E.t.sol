@@ -389,7 +389,7 @@ contract BinanceHookE2E is BinanceHookE2EBase {
 
     /// @dev External wrapper so the API call can be try/caught and turned into a skip.
     function fetchLiveSwapExternal(uint256 amountIn) external returns (BinanceSwapTx memory swapTx) {
-        swapTx = binanceQuoteAndSwap(56, USDT, AAPLB, amountIn, account, "1");
+        swapTx = binanceQuoteAndSwap(56, USDT, AAPLB, amountIn, account, "1", false);
     }
 
     function test_Live_USDT_to_AAPLB_LiquidMesh() public {
