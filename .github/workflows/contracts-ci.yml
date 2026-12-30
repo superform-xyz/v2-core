@@ -171,8 +171,32 @@ jobs:
             echo $(($EPOCHSECONDS - $EPOCHSECONDS % 604800))
           )" >> $GITHUB_ENV
 
+      # Solc spends most of this job compiling from scratch. Forge hashes every
+      # source, so with the last build restored it recompiles only what changed.
+      # main always compiles clean.
+      - name: "Restore the last Forge build"
+        id: forge-build
+        if: github.ref != 'refs/heads/main'
+        uses: "actions/cache/restore@v4"
+        with:
+          path: |
+            cache/solidity-files-cache.json
+            out
+          key: forge-test-${{ runner.os }}-${{ hashFiles('foundry.toml') }}-${{ github.sha }}
+          restore-keys: forge-test-${{ runner.os }}-${{ hashFiles('foundry.toml') }}-
+
       - name: "Run the tests"
         run: "make ftest-ci"
+
+      # Saved even when a test fails, so the push that fixes it starts warm.
+      - name: "Save the Forge build"
+        if: ${{ !cancelled() && steps.forge-build.outputs.cache-primary-key != '' && steps.forge-build.outputs.cache-hit != 'true' }}
+        uses: "actions/cache/save@v4"
+        with:
+          path: |
+            cache/solidity-files-cache.json
+            out
+          key: ${{ steps.forge-build.outputs.cache-primary-key }}
 
       - name: "Add test summary"
         run: |
